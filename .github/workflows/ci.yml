@@ -11,13 +11,14 @@ jobs:
   analyze_and_test:
     name: Analyze & Unit/Widget Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install SQLite shared library for FFI tests
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+        run: sudo apt-get update && sudo apt-get install -y sqlite3 libsqlite3-dev
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -35,7 +36,7 @@ jobs:
         run: flutter analyze --no-fatal-infos
 
       - name: Run unit, persistence, sync & widget tests
-        run: flutter test --reporter expanded
+        run: flutter test --reporter expanded --timeout 20s
 
   build_android_debug:
     name: Android Debug APK Smoke Build
