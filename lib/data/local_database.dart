@@ -757,17 +757,17 @@ class LocalDatabase {
     final candidates = <String>[];
 
     const queries = [
-      'SELECT MAX(hlc_timestamp) AS max_hlc FROM groups',
-      'SELECT MAX(hlc_timestamp) AS max_hlc FROM expenses',
-      'SELECT MAX(hlc_timestamp) AS max_hlc FROM settlements',
-      'SELECT MAX(hlc_timestamp) AS max_hlc FROM sync_outbox',
-      'SELECT MAX(last_hlc) AS max_hlc FROM sync_cursors WHERE last_hlc IS NOT NULL',
+      'SELECT DISTINCT hlc_timestamp AS max_hlc FROM groups',
+      'SELECT DISTINCT hlc_timestamp AS max_hlc FROM expenses',
+      'SELECT DISTINCT hlc_timestamp AS max_hlc FROM settlements',
+      'SELECT DISTINCT hlc_timestamp AS max_hlc FROM sync_outbox',
+      'SELECT DISTINCT last_hlc AS max_hlc FROM sync_cursors WHERE last_hlc IS NOT NULL',
     ];
 
     for (final sql in queries) {
       final rows = await exec.rawQuery(sql);
-      if (rows.isNotEmpty) {
-        final raw = rows.first['max_hlc'] as String?;
+      for (final row in rows) {
+        final raw = row['max_hlc'] as String?;
         if (raw != null && raw.isNotEmpty) {
           candidates.add(raw);
         }

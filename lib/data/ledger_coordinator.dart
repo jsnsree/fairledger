@@ -27,9 +27,19 @@ class LedgerCoordinator {
     if (_clockSeeded) return;
     final persistedMax = await localDb.getMaxHlcTimestamp();
     if (persistedMax != null) {
-      _clock = HlcTimestamp.mergeRemote(_clock, persistedMax, nodeId);
+      if (_clock == null || persistedMax.compareTo(_clock!) > 0) {
+        _clock = persistedMax;
+      }
     }
     _clockSeeded = true;
+  }
+
+  Future<void> _enqueueLocalOp(
+    SyncOperation op,
+    DatabaseExecutor executor,
+  ) async {
+    await localDb.enqueueOutbox(op, executor: executor);
+    await localDb.markOpApplied(op.opId, op.groupId, executor: executor);
   }
 
   Future<String> _nextHlc(String nodeId) async {
@@ -93,7 +103,10 @@ class LedgerCoordinator {
       try {
         final user = await syncRepo.currentUser();
         if (user != null) {
-          final folderId = await syncRepo.ensureGroupContainer(group);
+          final existingFolderId = group.driveFolderId;
+      final folderId = (existingFolderId != null && existingFolderId.isNotEmpty)
+          ? existingFolderId
+          : await syncRepo.ensureGroupContainer(group);
           group = group.copyWith(driveFolderId: folderId);
         }
       } catch (_) {
@@ -103,7 +116,7 @@ class LedgerCoordinator {
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertGroupLww(group, executor: txn);
-      await localDb.enqueueOutbox(
+      await _enqueueLocalOp(
         SyncOperation(
           opId: _uuid.v4(),
           groupId: group.id,
@@ -113,7 +126,7 @@ class LedgerCoordinator {
           type: SyncOpType.upsertGroup,
           payload: group.toJson(),
         ),
-        executor: txn,
+        txn,
       );
     });
     return group;
@@ -188,7 +201,10 @@ class LedgerCoordinator {
       try {
         final user = await syncRepo.currentUser();
         if (user != null) {
-          final folderId = await syncRepo.ensureGroupContainer(group);
+          final existingFolderId = group.driveFolderId;
+      final folderId = (existingFolderId != null && existingFolderId.isNotEmpty)
+          ? existingFolderId
+          : await syncRepo.ensureGroupContainer(group);
           group = group.copyWith(driveFolderId: folderId);
         }
       } catch (_) {
@@ -198,7 +214,7 @@ class LedgerCoordinator {
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertGroupLww(group, executor: txn);
-      await localDb.enqueueOutbox(
+      await _enqueueLocalOp(
         SyncOperation(
           opId: _uuid.v4(),
           groupId: group.id,
@@ -208,7 +224,7 @@ class LedgerCoordinator {
           type: SyncOpType.upsertGroup,
           payload: group.toJson(),
         ),
-        executor: txn,
+        txn,
       );
     });
 
@@ -238,7 +254,7 @@ class LedgerCoordinator {
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertGroupLww(group, executor: txn);
-      await localDb.enqueueOutbox(
+      await _enqueueLocalOp(
         SyncOperation(
           opId: _uuid.v4(),
           groupId: group.id,
@@ -248,7 +264,7 @@ class LedgerCoordinator {
           type: SyncOpType.upsertGroup,
           payload: group.toJson(),
         ),
-        executor: txn,
+        txn,
       );
     });
     return group;
@@ -319,7 +335,7 @@ class LedgerCoordinator {
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertExpenseLww(expense, executor: txn);
-      await localDb.enqueueOutbox(
+      await _enqueueLocalOp(
         SyncOperation(
           opId: _uuid.v4(),
           groupId: groupId,
@@ -329,7 +345,7 @@ class LedgerCoordinator {
           type: SyncOpType.upsertExpense,
           payload: expense.toJson(),
         ),
-        executor: txn,
+        txn,
       );
     });
     return expense;
@@ -357,7 +373,7 @@ class LedgerCoordinator {
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertExpenseLww(expense, executor: txn);
-      await localDb.enqueueOutbox(
+      await _enqueueLocalOp(
         SyncOperation(
           opId: _uuid.v4(),
           groupId: expense.groupId,
@@ -369,7 +385,7 @@ class LedgerCoordinator {
               : SyncOpType.upsertExpense,
           payload: expense.toJson(),
         ),
-        executor: txn,
+        txn,
       );
     });
     return expense;
@@ -390,7 +406,7 @@ class LedgerCoordinator {
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertExpenseLww(tombstone, executor: txn);
-      await localDb.enqueueOutbox(
+      await _enqueueLocalOp(
         SyncOperation(
           opId: _uuid.v4(),
           groupId: tombstone.groupId,
@@ -400,7 +416,7 @@ class LedgerCoordinator {
           type: SyncOpType.deleteExpense,
           payload: tombstone.toJson(),
         ),
-        executor: txn,
+        txn,
       );
     });
     return tombstone;
@@ -443,7 +459,7 @@ class LedgerCoordinator {
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertSettlementLww(settlement, executor: txn);
-      await localDb.enqueueOutbox(
+      await _enqueueLocalOp(
         SyncOperation(
           opId: _uuid.v4(),
           groupId: groupId,
@@ -453,7 +469,7 @@ class LedgerCoordinator {
           type: SyncOpType.upsertSettlement,
           payload: settlement.toJson(),
         ),
-        executor: txn,
+        txn,
       );
     });
     return settlement;
@@ -480,7 +496,7 @@ class LedgerCoordinator {
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertSettlementLww(settlement, executor: txn);
-      await localDb.enqueueOutbox(
+      await _enqueueLocalOp(
         SyncOperation(
           opId: _uuid.v4(),
           groupId: settlement.groupId,
@@ -492,7 +508,7 @@ class LedgerCoordinator {
               : SyncOpType.upsertSettlement,
           payload: settlement.toJson(),
         ),
-        executor: txn,
+        txn,
       );
     });
     return settlement;
@@ -513,7 +529,7 @@ class LedgerCoordinator {
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertSettlementLww(tombstone, executor: txn);
-      await localDb.enqueueOutbox(
+      await _enqueueLocalOp(
         SyncOperation(
           opId: _uuid.v4(),
           groupId: tombstone.groupId,
@@ -523,7 +539,7 @@ class LedgerCoordinator {
           type: SyncOpType.deleteSettlement,
           payload: tombstone.toJson(),
         ),
-        executor: txn,
+        txn,
       );
     });
     return tombstone;
@@ -667,13 +683,14 @@ class LedgerCoordinator {
     final existing = _inFlightSync;
     if (existing != null) return existing;
 
-    final future = _runSyncAll();
-    _inFlightSync = future;
-    return future.whenComplete(() {
+    late final Future<SyncReport> future;
+    future = _runSyncAll().whenComplete(() {
       if (identical(_inFlightSync, future)) {
         _inFlightSync = null;
       }
     });
+    _inFlightSync = future;
+    return future;
   }
 
   Future<SyncReport> _runSyncAll() async {
@@ -705,7 +722,10 @@ class LedgerCoordinator {
         }
       }
 
-      final folderId = await syncRepo.ensureGroupContainer(group);
+      final existingFolderId = group.driveFolderId;
+      final folderId = (existingFolderId != null && existingFolderId.isNotEmpty)
+          ? existingFolderId
+          : await syncRepo.ensureGroupContainer(group);
       if (group.driveFolderId != folderId) {
         group = group.copyWith(
           driveFolderId: folderId,

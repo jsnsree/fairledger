@@ -24,6 +24,10 @@ class SuggestedTransfer {
 
   @override
   int get hashCode => Object.hash(fromUserId, toUserId, amountMinor, currency);
+
+  @override
+  String toString() =>
+      'SuggestedTransfer($fromUserId -> $toUserId, $amountMinor $currency)';
 }
 
 /// Computes net balances and simplifies group debts into minimal transfers.

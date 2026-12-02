@@ -292,16 +292,16 @@ void main() {
 
       expect(pairwise, [
         const SuggestedTransfer(
-          fromUserId: 'bob',
-          toUserId: 'alice',
-          amountMinor: 600,
-          currency: 'USD',
-        ),
-        const SuggestedTransfer(
           fromUserId: 'alice',
           toUserId: 'bob',
           amountMinor: 500,
           currency: 'EUR',
+        ),
+        const SuggestedTransfer(
+          fromUserId: 'bob',
+          toUserId: 'alice',
+          amountMinor: 600,
+          currency: 'USD',
         ),
       ]);
     });

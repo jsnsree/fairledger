@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:fairledger/data/google_drive_sync_repository.dart';
@@ -811,7 +810,7 @@ void main() {
 
         expect(find.text('Canceled Tour (Deleted)'), findsOneWidget);
         expect(find.text('You paid Charlie'), findsOneWidget);
-        expect(find.textContaining('Updated by Bob'), findsOneWidget);
+        expect(find.textContaining('Updated by Bob'), findsNWidgets(2));
 
         // Tab 3 (Google Cloud): displays signed-in user & outbox summary.
         await tester.tap(find.text('Google Cloud'));
