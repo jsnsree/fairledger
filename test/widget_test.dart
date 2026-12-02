@@ -1,0 +1,1218 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:fairledger/data/google_drive_sync_repository.dart';
+import 'package:fairledger/data/local_database.dart';
+import 'package:fairledger/data/sync_repository.dart';
+import 'package:fairledger/domain/models.dart';
+import 'package:fairledger/state/ledger_providers.dart';
+import 'package:fairledger/ui/add_expense_sheet.dart';
+import 'package:fairledger/ui/expense_detail_sheet.dart';
+import 'package:fairledger/ui/group_detail_screen.dart';
+import 'package:fairledger/ui/home_shell.dart';
+import 'package:fairledger/ui/settle_up_sheet.dart';
+import 'package:fairledger/ui/theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _FakeRemoteFile {
+  _FakeRemoteFile({
+    required this.fileId,
+    required this.authorKey,
+    required this.revisionId,
+    required this.bytes,
+    this.compactionEpoch = 0,
+  });
+
+  final String fileId;
+  final String authorKey;
+  String revisionId;
+  Uint8List bytes;
+  int compactionEpoch;
+
+  String get md5Checksum => md5.convert(bytes).toString();
+}
+
+class _FakeWidgetSyncRepository implements SyncRepository {
+  _FakeWidgetSyncRepository({AppUser? user}) : _user = user;
+
+  AppUser? _user;
+  int _revSeq = 0;
+  int _fileSeq = 0;
+
+  final Map<String, String> folderByGroupId = {};
+  final Map<String, ExpenseGroup> groupMetadataByFolder = {};
+  final Map<String, Map<String, _FakeRemoteFile>> filesByFolder = {};
+
+  String _nextRev() => 'rev-${++_revSeq}';
+
+  @override
+  Future<AppUser?> signIn() async => _user;
+
+  @override
+  Future<AppUser?> currentUser() async => _user;
+
+  @override
+  Future<void> signOut() async {
+    _user = null;
+  }
+
+  @override
+  Future<String> ensureGroupContainer(ExpenseGroup group) async {
+    final folderId =
+        (group.driveFolderId != null && group.driveFolderId!.isNotEmpty)
+            ? group.driveFolderId!
+            : folderByGroupId.putIfAbsent(group.id, () => 'folder-${group.id}');
+    folderByGroupId[group.id] = folderId;
+    groupMetadataByFolder[folderId] = group.copyWith(driveFolderId: folderId);
+    filesByFolder.putIfAbsent(folderId, () => {});
+    return folderId;
+  }
+
+  @override
+  Future<String> ensureMemberOpFile({
+    required String remoteContainerId,
+    required String groupId,
+    required String memberEmail,
+  }) async {
+    final normalized = memberEmail.trim().toLowerCase();
+    final authorKey = GoogleDriveSyncRepository.memberKeyFor(normalized);
+    final folder = filesByFolder.putIfAbsent(remoteContainerId, () => {});
+    for (final existing in folder.values) {
+      if (existing.authorKey == authorKey) {
+        return existing.fileId;
+      }
+    }
+    final fileId = 'file-${++_fileSeq}-$authorKey';
+    final bytes = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode({
+          'schemaVersion': 2,
+          'authorId': normalized,
+          'compactionEpoch': 0,
+          'operations': const <Map<String, dynamic>>[],
+        }),
+      ),
+    );
+    folder[fileId] = _FakeRemoteFile(
+      fileId: fileId,
+      authorKey: authorKey,
+      revisionId: _nextRev(),
+      bytes: bytes,
+    );
+    return fileId;
+  }
+
+  @override
+  Future<String?> inviteMemberByEmail({
+    required String remoteContainerId,
+    required String email,
+  }) async {
+    final group = groupMetadataByFolder[remoteContainerId];
+    return GoogleDriveSyncRepository.buildInviteUri(
+      driveFolderId: remoteContainerId,
+      groupId: group?.id,
+      groupName: group?.name,
+    );
+  }
+
+  @override
+  Future<List<String>> discoverSharedGroupContainers() async => const [];
+
+  @override
+  Future<RemoteMemberLog?> readMemberLog({
+    required String remoteContainerId,
+    required String fileId,
+  }) async {
+    final file = filesByFolder[remoteContainerId]?[fileId];
+    if (file == null) return null;
+    return RemoteMemberLog(
+      fileId: file.fileId,
+      rawBytes: Uint8List.fromList(file.bytes),
+      headRevisionId: file.revisionId,
+      md5Checksum: file.md5Checksum,
+      compactionEpoch: file.compactionEpoch,
+    );
+  }
+
+  @override
+  Future<RemoteCursorState> writeMemberLog({
+    required String remoteContainerId,
+    required String fileId,
+    required Uint8List rawBytes,
+    String? expectedRevisionId,
+    int compactionEpoch = 0,
+  }) async {
+    final folder = filesByFolder.putIfAbsent(remoteContainerId, () => {});
+    final existing = folder[fileId];
+    if (expectedRevisionId != null &&
+        existing != null &&
+        existing.revisionId != expectedRevisionId) {
+      throw RemoteRevisionConflictException(fileId);
+    }
+    final updated = _FakeRemoteFile(
+      fileId: fileId,
+      authorKey: existing?.authorKey ?? fileId,
+      revisionId: _nextRev(),
+      bytes: Uint8List.fromList(rawBytes),
+      compactionEpoch: compactionEpoch,
+    );
+    folder[fileId] = updated;
+    return RemoteCursorState(
+      fileId: updated.fileId,
+      authorKey: updated.authorKey,
+      headRevisionId: updated.revisionId,
+      md5Checksum: updated.md5Checksum,
+      compactionEpoch: updated.compactionEpoch,
+    );
+  }
+
+  @override
+  Future<void> pushOperations({
+    required String remoteContainerId,
+    required String authorId,
+    required List<SyncOperation> operations,
+  }) async {}
+
+  @override
+  Future<SyncPullResult> pullOperationsIncremental({
+    required String remoteContainerId,
+    required Map<String, RemoteCursorState> knownCursors,
+  }) async {
+    return SyncPullResult(
+      operations: const [],
+      updatedCursors: const [],
+      discoveredGroup: groupMetadataByFolder[remoteContainerId],
+    );
+  }
+
+  @override
+  Future<List<SyncOperation>> pullOperations({
+    required String remoteContainerId,
+  }) async =>
+      const [];
+
+  @override
+  Future<ExpenseGroup?> joinGroupContainer({
+    required String invitePayloadOrFolderId,
+  }) async {
+    final parsed =
+        GoogleDriveSyncRepository.parseInvitePayload(invitePayloadOrFolderId);
+    return groupMetadataByFolder[parsed.folderId];
+  }
+
+  @override
+  Future<String> uploadReceipt({
+    required String remoteContainerId,
+    required String receiptId,
+    required Uint8List jpegBytes,
+  }) async =>
+      'receipt-$receiptId';
+}
+
+Future<({Database rawDb, LocalDatabase localDb})> _openInMemoryDb() async {
+  final rawDb = await databaseFactoryFfi.openDatabase(
+    inMemoryDatabasePath,
+    options: OpenDatabaseOptions(
+      version: LocalDatabase.schemaVersion,
+      singleInstance: false,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            avatar_url TEXT,
+            default_currency TEXT NOT NULL DEFAULT 'USD'
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS groups (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            default_currency TEXT NOT NULL,
+            member_ids_json TEXT NOT NULL,
+            created_at_millis INTEGER NOT NULL,
+            hlc_timestamp TEXT NOT NULL,
+            drive_folder_id TEXT,
+            simplify_debts INTEGER NOT NULL DEFAULT 1,
+            is_direct INTEGER NOT NULL DEFAULT 0
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS expenses (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            amount_minor INTEGER NOT NULL,
+            currency TEXT NOT NULL,
+            category TEXT NOT NULL,
+            expense_date_millis INTEGER NOT NULL,
+            split_mode TEXT NOT NULL,
+            payers_json TEXT NOT NULL,
+            splits_json TEXT NOT NULL,
+            updated_by TEXT NOT NULL,
+            hlc_timestamp TEXT NOT NULL,
+            notes TEXT,
+            receipt_drive_file_id TEXT,
+            is_deleted INTEGER NOT NULL DEFAULT 0
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS settlements (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            from_user_id TEXT NOT NULL,
+            to_user_id TEXT NOT NULL,
+            amount_minor INTEGER NOT NULL,
+            currency TEXT NOT NULL,
+            settled_at_millis INTEGER NOT NULL,
+            updated_by TEXT NOT NULL,
+            hlc_timestamp TEXT NOT NULL,
+            method TEXT NOT NULL,
+            note TEXT,
+            is_deleted INTEGER NOT NULL DEFAULT 0
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS sync_outbox (
+            op_id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            hlc_timestamp TEXT NOT NULL,
+            op_json TEXT NOT NULL
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS applied_ops (
+            op_id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            applied_at_millis INTEGER NOT NULL
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS sync_cursors (
+            group_id TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            author_key TEXT NOT NULL,
+            last_revision_id TEXT,
+            last_md5 TEXT,
+            last_hlc TEXT,
+            last_compaction_epoch INTEGER NOT NULL DEFAULT 0,
+            last_synced_millis INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (group_id, file_id)
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+          )
+        ''');
+      },
+    ),
+  );
+  return (rawDb: rawDb, localDb: LocalDatabase(database: rawDb));
+}
+
+Future<void> _settleFfi(
+  WidgetTester tester, {
+  FutureOr<bool> Function()? until,
+}) async {
+  await tester.pump();
+  await tester.runAsync(() async {
+    final deadline = DateTime.now().add(const Duration(seconds: 3));
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    while (until != null && !(await until()) && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+    }
+  });
+  await tester.pumpAndSettle();
+}
+
+Finder _textFieldWithLabel(String label) {
+  return find.byWidgetPredicate(
+    (w) => w is TextField && w.decoration?.labelText == label,
+  );
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
+
+  const alice = AppUser(
+    id: 'alice@example.com',
+    email: 'alice@example.com',
+    displayName: 'Alice',
+  );
+  const bob = AppUser(
+    id: 'bob@example.com',
+    email: 'bob@example.com',
+    displayName: 'Bob',
+  );
+  const charlie = AppUser(
+    id: 'charlie@example.com',
+    email: 'charlie@example.com',
+    displayName: 'Charlie',
+  );
+
+  Future<({Database rawDb, LocalDatabase localDb, _FakeWidgetSyncRepository sync})>
+      createHarness(
+    WidgetTester tester, {
+    AppUser? currentUser = alice,
+    Future<void> Function(LocalDatabase db)? seed,
+  }) async {
+    final opened = await tester.runAsync(() async {
+      final res = await _openInMemoryDb();
+      await res.localDb.upsertUser(alice);
+      await res.localDb.upsertUser(bob);
+      await res.localDb.upsertUser(charlie);
+      if (seed != null) {
+        await seed(res.localDb);
+      }
+      return res;
+    });
+    final sync = _FakeWidgetSyncRepository(user: currentUser);
+    addTearDown(() async {
+      await tester.runAsync(() => opened!.rawDb.close());
+    });
+    return (
+      rawDb: opened!.rawDb,
+      localDb: opened.localDb,
+      sync: sync,
+    );
+  }
+
+  void setLargeViewport(WidgetTester tester) {
+    tester.view.physicalSize = const Size(800, 1400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  }
+
+  group('HomeShell 4-tab navigation, isDirect filtering & Friends balances', () {
+    testWidgets(
+      'navigates 4 tabs, excludes isDirect groups from Groups tab, and aggregates cross-group balances on Friends tab',
+      (tester) async {
+        setLargeViewport(tester);
+
+        const groupTrip = ExpenseGroup(
+          id: 'g-trip',
+          name: 'Alpine Trip',
+          category: GroupCategory.trip,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 3000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+        );
+        const groupEuro = ExpenseGroup(
+          id: 'g-euro',
+          name: 'Euro Weekend',
+          category: GroupCategory.trip,
+          defaultCurrency: 'EUR',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 2000,
+          hlcTimestamp: '0001733097600000-0002-alice@example.com',
+        );
+        const directBob = ExpenseGroup(
+          id: 'g-direct-bob',
+          name: 'Direct Bob Ledger',
+          category: GroupCategory.friends,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0003-alice@example.com',
+          isDirect: true,
+        );
+        const groupLunch = ExpenseGroup(
+          id: 'g-lunch',
+          name: 'Lunch Club',
+          category: GroupCategory.other,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'charlie@example.com'],
+          createdAtMillis: 500,
+          hlcTimestamp: '0001733097600000-0004-alice@example.com',
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) async {
+            await db.upsertGroupLww(groupTrip);
+            await db.upsertGroupLww(groupEuro);
+            await db.upsertGroupLww(directBob);
+            await db.upsertGroupLww(groupLunch);
+
+            // Alpine Trip (USD): Alice paid $30 -> Bob owes Alice $15.00
+            await db.upsertExpenseLww(
+              const Expense(
+                id: 'e-trip',
+                groupId: 'g-trip',
+                title: 'Cable Car',
+                amountMinor: 3000,
+                currency: 'USD',
+                category: 'Travel',
+                expenseDateMillis: 1733097600000,
+                splitMode: SplitMode.equal,
+                payers: [ExpensePayer(userId: 'alice@example.com', paidMinor: 3000)],
+                splits: [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 1500),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 1500),
+                ],
+                updatedBy: 'alice@example.com',
+                hlcTimestamp: '0001733097600000-0005-alice@example.com',
+              ),
+            );
+
+            // Direct Bob (USD): Bob paid $5 -> Alice owes Bob $2.50 (Net Bob USD = +$12.50)
+            await db.upsertExpenseLww(
+              const Expense(
+                id: 'e-direct',
+                groupId: 'g-direct-bob',
+                title: 'Coffee',
+                amountMinor: 500,
+                currency: 'USD',
+                category: 'Food & Drink',
+                expenseDateMillis: 1733097601000,
+                splitMode: SplitMode.equal,
+                payers: [ExpensePayer(userId: 'bob@example.com', paidMinor: 500)],
+                splits: [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 250),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 250),
+                ],
+                updatedBy: 'bob@example.com',
+                hlcTimestamp: '0001733097600000-0006-bob@example.com',
+              ),
+            );
+
+            // Euro Weekend (EUR): Alice paid €20 -> Bob owes Alice €10.00
+            await db.upsertExpenseLww(
+              const Expense(
+                id: 'e-euro',
+                groupId: 'g-euro',
+                title: 'Train Tickets',
+                amountMinor: 2000,
+                currency: 'EUR',
+                category: 'Travel',
+                expenseDateMillis: 1733097602000,
+                splitMode: SplitMode.equal,
+                payers: [ExpensePayer(userId: 'alice@example.com', paidMinor: 2000)],
+                splits: [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 1000),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 1000),
+                ],
+                updatedBy: 'alice@example.com',
+                hlcTimestamp: '0001733097600000-0007-alice@example.com',
+              ),
+            );
+
+            // Deleted tombstone in Alpine Trip to verify Activity feed rendering
+            await db.upsertExpenseLww(
+              const Expense(
+                id: 'e-deleted',
+                groupId: 'g-trip',
+                title: 'Canceled Tour',
+                amountMinor: 4000,
+                currency: 'USD',
+                category: 'Entertainment',
+                expenseDateMillis: 1733097605000,
+                splitMode: SplitMode.equal,
+                payers: [ExpensePayer(userId: 'bob@example.com', paidMinor: 4000)],
+                splits: [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 2000),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 2000),
+                ],
+                updatedBy: 'bob@example.com',
+                hlcTimestamp: '0001733097600000-0008-bob@example.com',
+                isDeleted: true,
+              ),
+            );
+
+            // Lunch Club (USD): Charlie paid $15 -> Alice owes $7.50, then settled $2.50 -> Net -$5.00
+            await db.upsertExpenseLww(
+              const Expense(
+                id: 'e-lunch',
+                groupId: 'g-lunch',
+                title: 'Ramen',
+                amountMinor: 1500,
+                currency: 'USD',
+                category: 'Food & Drink',
+                expenseDateMillis: 1733097603000,
+                splitMode: SplitMode.equal,
+                payers: [ExpensePayer(userId: 'charlie@example.com', paidMinor: 1500)],
+                splits: [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 750),
+                  ExpenseSplit(userId: 'charlie@example.com', owedMinor: 750),
+                ],
+                updatedBy: 'charlie@example.com',
+                hlcTimestamp: '0001733097600000-0009-charlie@example.com',
+              ),
+            );
+            await db.upsertSettlementLww(
+              const Settlement(
+                id: 's-lunch',
+                groupId: 'g-lunch',
+                fromUserId: 'alice@example.com',
+                toUserId: 'charlie@example.com',
+                amountMinor: 250,
+                currency: 'USD',
+                settledAtMillis: 1733097604000,
+                updatedBy: 'alice@example.com',
+                hlcTimestamp: '0001733097600000-0010-alice@example.com',
+                method: 'Cash',
+              ),
+            );
+          },
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: const HomeShell(),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(HomeShell)),
+            );
+            return container.read(ledgerProvider).groups.length == 4;
+          },
+        );
+
+        // Verify all 4 NavigationBar destinations exist.
+        expect(find.byType(NavigationDestination), findsNWidgets(4));
+        expect(find.text('Groups'), findsOneWidget);
+        expect(find.text('Friends'), findsOneWidget);
+        expect(find.text('Activity'), findsOneWidget);
+        expect(find.text('Google Cloud'), findsOneWidget);
+
+        // Tab 0 (Groups): non-direct groups visible, isDirect excluded.
+        expect(find.text('Alpine Trip'), findsOneWidget);
+        expect(find.text('Euro Weekend'), findsOneWidget);
+        expect(find.text('Lunch Club'), findsOneWidget);
+        expect(find.text('Direct Bob Ledger'), findsNothing);
+        expect(find.text('New Group'), findsOneWidget);
+
+        // Tab 1 (Friends): cross-group net balances rendered per friend.
+        await tester.tap(find.text('Friends'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Add Friend'), findsOneWidget);
+        expect(find.text('Bob'), findsOneWidget);
+        expect(find.text('Charlie'), findsOneWidget);
+        expect(find.text(r'Owes you $12.50 • Owes you €10.00'), findsOneWidget);
+        expect(find.text(r'You owe $5.00'), findsOneWidget);
+
+        // Tap Bob to verify FriendDetailScreen cross-group + 1-on-1 breakdown.
+        await tester.tap(find.text('Bob'));
+        await tester.pumpAndSettle();
+        expect(find.text('1-on-1 Ledger (Bob)'), findsOneWidget);
+        expect(find.text(r'Bob owes you $12.50'), findsOneWidget);
+        expect(find.text('Bob owes you €10.00'), findsOneWidget);
+
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+
+        // Tab 2 (Activity): displays tombstones and settlements.
+        await tester.tap(find.text('Activity'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Canceled Tour (Deleted)'), findsOneWidget);
+        expect(find.text('You paid Charlie'), findsOneWidget);
+        expect(find.textContaining('Updated by Bob'), findsOneWidget);
+
+        // Tab 3 (Google Cloud): displays signed-in user & outbox summary.
+        await tester.tap(find.text('Google Cloud'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Your Own Google Cloud Storage'), findsOneWidget);
+        expect(find.text('Alice'), findsOneWidget);
+        expect(find.text('alice@example.com'), findsOneWidget);
+        expect(find.text('Pending offline changes: 0'), findsOneWidget);
+      },
+    );
+  });
+
+  group('GroupDetailScreen simplifyDebts, empty category & Settlement History', () {
+    testWidgets(
+      'renders simplified vs pairwise balances, handles empty category with ?, and displays Settlement History',
+      (tester) async {
+        setLargeViewport(tester);
+
+        const group = ExpenseGroup(
+          id: 'g-detail',
+          name: 'Road Trip',
+          category: GroupCategory.trip,
+          defaultCurrency: 'USD',
+          memberIds: [
+            'alice@example.com',
+            'bob@example.com',
+            'charlie@example.com',
+          ],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          simplifyDebts: true,
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) async {
+            await db.upsertGroupLww(group);
+            await db.upsertExpenseLww(
+              const Expense(
+                id: 'e1',
+                groupId: 'g-detail',
+                title: 'Mystery Dinner',
+                amountMinor: 3000,
+                currency: 'USD',
+                category: '', // Empty category must safely fall back to '?'
+                expenseDateMillis: 1733097600000,
+                splitMode: SplitMode.equal,
+                payers: [ExpensePayer(userId: 'alice@example.com', paidMinor: 3000)],
+                splits: [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 1000),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 1000),
+                  ExpenseSplit(userId: 'charlie@example.com', owedMinor: 1000),
+                ],
+                updatedBy: 'alice@example.com',
+                hlcTimestamp: '0001733097600000-0002-alice@example.com',
+              ),
+            );
+            await db.upsertExpenseLww(
+              const Expense(
+                id: 'e2',
+                groupId: 'g-detail',
+                title: 'Taxi',
+                amountMinor: 2000,
+                currency: 'USD',
+                category: 'Travel',
+                expenseDateMillis: 1733097601000,
+                splitMode: SplitMode.equal,
+                payers: [ExpensePayer(userId: 'bob@example.com', paidMinor: 2000)],
+                splits: [
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 1000),
+                  ExpenseSplit(userId: 'charlie@example.com', owedMinor: 1000),
+                ],
+                updatedBy: 'bob@example.com',
+                hlcTimestamp: '0001733097600000-0003-bob@example.com',
+              ),
+            );
+            await db.upsertSettlementLww(
+              const Settlement(
+                id: 's1',
+                groupId: 'g-detail',
+                fromUserId: 'charlie@example.com',
+                toUserId: 'alice@example.com',
+                amountMinor: 500,
+                currency: 'USD',
+                settledAtMillis: 1733097602000,
+                updatedBy: 'charlie@example.com',
+                hlcTimestamp: '0001733097600000-0004-charlie@example.com',
+                method: 'UPI',
+                note: 'Partial payback',
+              ),
+            );
+          },
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: const GroupDetailScreen(group: group),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(GroupDetailScreen)),
+            );
+            return container.read(ledgerProvider).expenses.length == 2;
+          },
+        );
+
+        // Simplified mode: Charlie -> You $15.00
+        expect(find.text('Simplified Settlement Plan'), findsOneWidget);
+        expect(find.text('Simplified'), findsOneWidget);
+        expect(find.text('Charlie → You'), findsOneWidget);
+        expect(find.text(r'Settle $15.00'), findsOneWidget);
+        expect(find.text('Bob → You'), findsNothing);
+
+        // Empty category safely renders '?' without throwing RangeError.
+        expect(find.text('Mystery Dinner'), findsOneWidget);
+        expect(find.text('?'), findsOneWidget);
+        expect(find.text('T'), findsOneWidget);
+
+        // Settlement History section displays active settlement.
+        await tester.scrollUntilVisible(
+          find.text('Settlement History (1)'),
+          200,
+        );
+        expect(find.text('Settlement History (1)'), findsOneWidget);
+        expect(find.text('Charlie paid You'), findsOneWidget);
+        expect(find.textContaining('UPI'), findsOneWidget);
+        expect(find.textContaining('Partial payback'), findsOneWidget);
+        expect(find.text(r'$5.00'), findsOneWidget);
+
+        // Toggle simplifyDebts -> false and verify live pairwise balance rendering.
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(GroupDetailScreen)),
+        );
+        await tester.runAsync(
+          () => container
+              .read(ledgerProvider.notifier)
+              .updateGroup(group.copyWith(simplifyDebts: false)),
+        );
+        await _settleFfi(tester);
+
+        expect(find.text('Direct Pairwise Balances'), findsOneWidget);
+        expect(find.text('Direct'), findsOneWidget);
+        expect(find.text('Bob → You'), findsOneWidget);
+        expect(find.text('Charlie → Bob'), findsOneWidget);
+        expect(find.text('Charlie → You'), findsOneWidget);
+        expect(find.text(r'Settle $10.00'), findsNWidgets(2));
+        expect(find.text(r'Settle $5.00'), findsOneWidget);
+      },
+    );
+  });
+
+  group('AddExpenseSheet & SettleUpSheet', () {
+    testWidgets(
+      'AddExpenseSheet create mode validates multi-payer sum, participant checkboxes, and persists Notes',
+      (tester) async {
+        setLargeViewport(tester);
+
+        const group = ExpenseGroup(
+          id: 'g-add',
+          name: 'Housemates',
+          category: GroupCategory.home,
+          defaultCurrency: 'USD',
+          memberIds: [
+            'alice@example.com',
+            'bob@example.com',
+            'charlie@example.com',
+          ],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) => db.upsertGroupLww(group),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: Center(
+                    child: ElevatedButton(
+                      onPressed: () {
+                        showModalBottomSheet<void>(
+                          context: context,
+                          isScrollControlled: true,
+                          builder: (_) => const AddExpenseSheet(group: group),
+                        );
+                      },
+                      child: const Text('Open Add Sheet'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.text('Open Add Sheet')),
+            );
+            return container.read(ledgerProvider).groups.length == 1;
+          },
+        );
+
+        await tester.tap(find.text('Open Add Sheet'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Add Expense — Housemates'), findsOneWidget);
+        expect(find.text('Save Expense'), findsOneWidget);
+        expect(_textFieldWithLabel('Notes (optional)'), findsOneWidget);
+
+        // Participant checkboxes: uncheck Charlie, verify 0-participant guard, then re-check You & Bob.
+        expect(find.text('Split among (3/3)'), findsOneWidget);
+        await tester.ensureVisible(find.widgetWithText(CheckboxListTile, 'Charlie'));
+        await tester.tap(find.widgetWithText(CheckboxListTile, 'Charlie'));
+        await tester.pumpAndSettle();
+        expect(find.text('Split among (2/3)'), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(CheckboxListTile, 'You'));
+        await tester.tap(find.widgetWithText(CheckboxListTile, 'Bob'));
+        await tester.pumpAndSettle();
+        expect(find.text('Split among (0/3)'), findsOneWidget);
+        expect(
+          find.text('Select at least one participant to split this expense.'),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.widgetWithText(CheckboxListTile, 'You'));
+        await tester.tap(find.widgetWithText(CheckboxListTile, 'Bob'));
+        await tester.pumpAndSettle();
+        expect(find.text('Split among (2/3)'), findsOneWidget);
+
+        // Fill Description & Amount.
+        await tester.enterText(_textFieldWithLabel('Description'), 'Groceries');
+        await tester.enterText(_textFieldWithLabel('Amount (USD)'), '30.00');
+        await tester.pumpAndSettle();
+
+        // Enable "Multiple people paid" and test live + submit validation.
+        await tester.ensureVisible(
+          find.widgetWithText(SwitchListTile, 'Multiple people paid'),
+        );
+        await tester.tap(
+          find.widgetWithText(SwitchListTile, 'Multiple people paid'),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(_textFieldWithLabel('You paid (USD)'), '10.00');
+        await tester.enterText(_textFieldWithLabel('Bob paid (USD)'), '10.00');
+        await tester.pumpAndSettle();
+
+        expect(find.text(r'Payers remaining: $10.00'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('Save Expense'));
+        await tester.tap(find.text('Save Expense'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text(r'Payers sum ($20.00) must equal $30.00'),
+          findsOneWidget,
+        );
+        final beforeSave = await tester.runAsync(
+          () => harness.localDb.getExpenses(groupId: group.id),
+        );
+        expect(beforeSave, isEmpty);
+
+        // Test overpaid live warning, then fix to exact $30.00 and add Notes.
+        await tester.enterText(_textFieldWithLabel('Bob paid (USD)'), '25.00');
+        await tester.pumpAndSettle();
+        expect(find.text(r'Payers overpaid by $5.00'), findsOneWidget);
+
+        await tester.enterText(_textFieldWithLabel('Bob paid (USD)'), '20.00');
+        await tester.ensureVisible(_textFieldWithLabel('Notes (optional)'));
+        await tester.enterText(
+          _textFieldWithLabel('Notes (optional)'),
+          'Organic produce',
+        );
+        await tester.pumpAndSettle();
+
+        await tester.ensureVisible(find.text('Save Expense'));
+        await tester.tap(find.text('Save Expense'));
+
+        await _settleFfi(
+          tester,
+          until: () async {
+            final saved = await harness.localDb.getExpenses(groupId: group.id);
+            return saved.length == 1;
+          },
+        );
+
+        final saved = await tester.runAsync(
+          () => harness.localDb.getExpenses(groupId: group.id),
+        );
+        expect(saved!.single.title, 'Groceries');
+        expect(saved.single.amountMinor, 3000);
+        expect(saved.single.notes, 'Organic produce');
+        expect(saved.single.payers.length, 2);
+        expect(saved.single.splits.map((s) => s.userId).toList(), [
+          'alice@example.com',
+          'bob@example.com',
+        ]);
+      },
+    );
+
+    testWidgets(
+      'AddExpenseSheet edit mode pre-populates fields and updates existing expense',
+      (tester) async {
+        setLargeViewport(tester);
+
+        const group = ExpenseGroup(
+          id: 'g-edit',
+          name: 'Weekend Cabin',
+          category: GroupCategory.trip,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+        );
+        const existingExpense = Expense(
+          id: 'exp-edit-1',
+          groupId: 'g-edit',
+          title: 'Old Cabin',
+          amountMinor: 5000,
+          currency: 'USD',
+          category: 'Lodging',
+          expenseDateMillis: 1733097600000,
+          splitMode: SplitMode.equal,
+          payers: [
+            ExpensePayer(userId: 'alice@example.com', paidMinor: 3000),
+            ExpensePayer(userId: 'bob@example.com', paidMinor: 2000),
+          ],
+          splits: [
+            ExpenseSplit(userId: 'alice@example.com', owedMinor: 2500),
+            ExpenseSplit(userId: 'bob@example.com', owedMinor: 2500),
+          ],
+          updatedBy: 'alice@example.com',
+          hlcTimestamp: '0001733097600000-0002-alice@example.com',
+          notes: 'Check-in at 3pm',
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) async {
+            await db.upsertGroupLww(group);
+            await db.upsertExpenseLww(existingExpense);
+          },
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: Center(
+                    child: ElevatedButton(
+                      onPressed: () {
+                        showModalBottomSheet<void>(
+                          context: context,
+                          isScrollControlled: true,
+                          builder: (_) => const ExpenseDetailSheet(
+                            group: group,
+                            expense: existingExpense,
+                          ),
+                        );
+                      },
+                      child: const Text('Open Detail'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.text('Open Detail')),
+            );
+            return container.read(ledgerProvider).expenses.length == 1;
+          },
+        );
+
+        await tester.tap(find.text('Open Detail'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Check-in at 3pm'), findsOneWidget);
+        await tester.tap(find.text('Edit'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Edit Expense — Weekend Cabin'), findsOneWidget);
+        expect(find.text('Update Expense'), findsOneWidget);
+        expect(find.text('Old Cabin'), findsOneWidget);
+        expect(find.text('50.00'), findsOneWidget);
+        expect(find.text('30.00'), findsOneWidget);
+        expect(find.text('20.00'), findsOneWidget);
+        expect(find.text('Check-in at 3pm'), findsOneWidget);
+
+        await tester.enterText(
+          _textFieldWithLabel('Description'),
+          'Updated Cabin',
+        );
+        await tester.ensureVisible(_textFieldWithLabel('Notes (optional)'));
+        await tester.enterText(
+          _textFieldWithLabel('Notes (optional)'),
+          'Late checkout',
+        );
+        await tester.ensureVisible(find.text('Update Expense'));
+        await tester.tap(find.text('Update Expense'));
+
+        await _settleFfi(
+          tester,
+          until: () async {
+            final list = await harness.localDb.getExpenses(groupId: group.id);
+            return list.single.title == 'Updated Cabin';
+          },
+        );
+
+        final updated = await tester.runAsync(
+          () => harness.localDb.getExpenses(groupId: group.id),
+        );
+        expect(updated!.single.id, existingExpense.id);
+        expect(updated.single.title, 'Updated Cabin');
+        expect(updated.single.notes, 'Late checkout');
+        expect(updated.single.amountMinor, 5000);
+      },
+    );
+
+    testWidgets(
+      'SettleUpSheet rejects same payer/recipient and non-positive amounts, then saves valid settlement',
+      (tester) async {
+        setLargeViewport(tester);
+
+        const group = ExpenseGroup(
+          id: 'g-settle',
+          name: 'Coffee Club',
+          category: GroupCategory.other,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) => db.upsertGroupLww(group),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: Center(
+                    child: ElevatedButton(
+                      onPressed: () {
+                        showModalBottomSheet<void>(
+                          context: context,
+                          isScrollControlled: true,
+                          builder: (_) => const SettleUpSheet(group: group),
+                        );
+                      },
+                      child: const Text('Open Settle Sheet'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.text('Open Settle Sheet')),
+            );
+            return container.read(ledgerProvider).groups.length == 1;
+          },
+        );
+
+        await tester.tap(find.text('Open Settle Sheet'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Record Settlement'), findsOneWidget);
+
+        // Select 'You' as Paid to so from == to ('alice@example.com' == 'alice@example.com').
+        await tester.tap(find.text('Bob'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('You').last);
+        await tester.pumpAndSettle();
+
+        await tester.enterText(_textFieldWithLabel('Amount (USD)'), '10.00');
+        await tester.tap(find.text('Save Settlement'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('Payer and recipient must be different people.'),
+          findsOneWidget,
+        );
+
+        // Restore Paid to = 'Bob', then validate zero and negative amounts.
+        await tester.tap(
+          find.byType(DropdownButtonFormField<String>).at(1),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Bob').last);
+        await tester.pumpAndSettle();
+
+        await tester.enterText(_textFieldWithLabel('Amount (USD)'), '0');
+        await tester.tap(find.text('Save Settlement'));
+        await tester.pumpAndSettle();
+        expect(find.text('Amount must be greater than zero'), findsOneWidget);
+
+        await tester.enterText(_textFieldWithLabel('Amount (USD)'), '-5');
+        await tester.tap(find.text('Save Settlement'));
+        await tester.pumpAndSettle();
+        expect(find.text('Amount must be greater than zero'), findsOneWidget);
+
+        final noneSaved = await tester.runAsync(
+          () => harness.localDb.getSettlements(groupId: group.id),
+        );
+        expect(noneSaved, isEmpty);
+
+        // Valid settlement succeeds and persists.
+        await tester.enterText(_textFieldWithLabel('Amount (USD)'), '12.50');
+        await tester.enterText(
+          _textFieldWithLabel('Note (optional)'),
+          'Paid via cash',
+        );
+        await tester.tap(find.text('Save Settlement'));
+
+        await _settleFfi(
+          tester,
+          until: () async {
+            final list = await harness.localDb.getSettlements(groupId: group.id);
+            return list.length == 1;
+          },
+        );
+
+        final saved = await tester.runAsync(
+          () => harness.localDb.getSettlements(groupId: group.id),
+        );
+        expect(saved!.single.fromUserId, 'alice@example.com');
+        expect(saved.single.toUserId, 'bob@example.com');
+        expect(saved.single.amountMinor, 1250);
+        expect(saved.single.note, 'Paid via cash');
+      },
+    );
+  });
+}

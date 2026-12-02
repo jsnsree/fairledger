@@ -1,0 +1,29 @@
+# Dart / Flutter
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+build/
+pubspec.lock
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Android / iOS generated & secrets
+android/app/google-services.json
+android/key.properties
+android/*.jks
+android/*.keystore
+ios/Runner/GoogleService-Info.plist
+ios/Pods/
+ios/.symlinks/
+*.p8
+*.p12
+*.mobileprovision
+
+# Environment & local artifacts
+.env
+.env.*
+*.log
