@@ -12,8 +12,8 @@ import 'package:fairledger/domain/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-class _FakeRemoteFile {
-  _FakeRemoteFile({
+class FakeRemoteFile {
+  FakeRemoteFile({
     required this.fileId,
     required this.authorKey,
     required this.revisionId,
@@ -39,7 +39,7 @@ class FakeSyncRepository implements SyncRepository {
 
   final Map<String, String> folderByGroupId = {};
   final Map<String, ExpenseGroup> groupMetadataByFolder = {};
-  final Map<String, Map<String, _FakeRemoteFile>> filesByFolder = {};
+  final Map<String, Map<String, FakeRemoteFile>> filesByFolder = {};
   final List<String> sharedContainerIds = [];
 
   int ensureGroupContainerCalls = 0;
@@ -83,7 +83,7 @@ class FakeSyncRepository implements SyncRepository {
       ),
     );
     final folder = filesByFolder.putIfAbsent(containerId, () => {});
-    folder[resolvedFileId] = _FakeRemoteFile(
+    folder[resolvedFileId] = FakeRemoteFile(
       fileId: resolvedFileId,
       authorKey: authorKey,
       revisionId: _nextRev(),
@@ -212,7 +212,7 @@ class FakeSyncRepository implements SyncRepository {
     }
 
     final nextRev = _nextRev();
-    final updated = _FakeRemoteFile(
+    final updated = FakeRemoteFile(
       fileId: fileId,
       authorKey: existing?.authorKey ?? fileId,
       revisionId: nextRev,
