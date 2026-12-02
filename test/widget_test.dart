@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:fairledger/data/google_drive_sync_repository.dart';
 import 'package:fairledger/data/local_database.dart';
 import 'package:fairledger/data/sync_repository.dart';
+import 'package:fairledger/domain/hlc.dart';
 import 'package:fairledger/domain/models.dart';
 import 'package:fairledger/state/ledger_providers.dart';
 import 'package:fairledger/ui/add_expense_sheet.dart';
@@ -15,9 +16,10 @@ import 'package:fairledger/ui/home_shell.dart';
 import 'package:fairledger/ui/settle_up_sheet.dart';
 import 'package:fairledger/ui/theme.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:sqflite/sqflite.dart';
 
 class _FakeRemoteFile {
   _FakeRemoteFile({
@@ -214,123 +216,306 @@ class _FakeWidgetSyncRepository implements SyncRepository {
       'receipt-$receiptId';
 }
 
-Future<({Database rawDb, LocalDatabase localDb})> _openInMemoryDb() async {
-  final rawDb = await databaseFactoryFfi.openDatabase(
-    inMemoryDatabasePath,
-    options: OpenDatabaseOptions(
-      version: LocalDatabase.schemaVersion,
-      singleInstance: false,
-      onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS users (
-            id TEXT PRIMARY KEY,
-            email TEXT NOT NULL,
-            display_name TEXT NOT NULL,
-            avatar_url TEXT,
-            default_currency TEXT NOT NULL DEFAULT 'USD'
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS groups (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            category TEXT NOT NULL,
-            default_currency TEXT NOT NULL,
-            member_ids_json TEXT NOT NULL,
-            created_at_millis INTEGER NOT NULL,
-            hlc_timestamp TEXT NOT NULL,
-            drive_folder_id TEXT,
-            simplify_debts INTEGER NOT NULL DEFAULT 1,
-            is_direct INTEGER NOT NULL DEFAULT 0
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS expenses (
-            id TEXT PRIMARY KEY,
-            group_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            amount_minor INTEGER NOT NULL,
-            currency TEXT NOT NULL,
-            category TEXT NOT NULL,
-            expense_date_millis INTEGER NOT NULL,
-            split_mode TEXT NOT NULL,
-            payers_json TEXT NOT NULL,
-            splits_json TEXT NOT NULL,
-            updated_by TEXT NOT NULL,
-            hlc_timestamp TEXT NOT NULL,
-            notes TEXT,
-            receipt_drive_file_id TEXT,
-            is_deleted INTEGER NOT NULL DEFAULT 0
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS settlements (
-            id TEXT PRIMARY KEY,
-            group_id TEXT NOT NULL,
-            from_user_id TEXT NOT NULL,
-            to_user_id TEXT NOT NULL,
-            amount_minor INTEGER NOT NULL,
-            currency TEXT NOT NULL,
-            settled_at_millis INTEGER NOT NULL,
-            updated_by TEXT NOT NULL,
-            hlc_timestamp TEXT NOT NULL,
-            method TEXT NOT NULL,
-            note TEXT,
-            is_deleted INTEGER NOT NULL DEFAULT 0
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS sync_outbox (
-            op_id TEXT PRIMARY KEY,
-            group_id TEXT NOT NULL,
-            hlc_timestamp TEXT NOT NULL,
-            op_json TEXT NOT NULL
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS applied_ops (
-            op_id TEXT PRIMARY KEY,
-            group_id TEXT NOT NULL,
-            applied_at_millis INTEGER NOT NULL
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS sync_cursors (
-            group_id TEXT NOT NULL,
-            file_id TEXT NOT NULL,
-            author_key TEXT NOT NULL,
-            last_revision_id TEXT,
-            last_md5 TEXT,
-            last_hlc TEXT,
-            last_compaction_epoch INTEGER NOT NULL DEFAULT 0,
-            last_synced_millis INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (group_id, file_id)
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS app_settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-          )
-        ''');
-      },
-    ),
-  );
-  return (rawDb: rawDb, localDb: LocalDatabase(database: rawDb));
+class _FakeTransaction implements Transaction {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Pure Dart in-memory [LocalDatabase] for deterministic widget tests inside
+/// `FakeAsync` without spawning `sqflite_common_ffi` background isolates.
+class _InMemoryLocalDatabase extends LocalDatabase {
+  final Map<String, AppUser> _users = {};
+  final Map<String, ExpenseGroup> _groups = {};
+  final Map<String, Expense> _expenses = {};
+  final Map<String, Settlement> _settlements = {};
+  final Map<String, SyncOperation> _outbox = {};
+  final Set<String> _appliedOps = {};
+  final Map<(String, String), SyncCursorRecord> _cursors = {};
+  final Map<String, String> _settings = {};
+
+  @override
+  Future<T> runInTransaction<T>(
+    Future<T> Function(Transaction txn) action,
+  ) async {
+    return action(_FakeTransaction());
+  }
+
+  @override
+  Future<void> upsertUser(AppUser user, {DatabaseExecutor? executor}) async {
+    _users[user.id] = user;
+  }
+
+  @override
+  Future<List<AppUser>> getUsers({DatabaseExecutor? executor}) async {
+    final list = _users.values.toList()
+      ..sort((a, b) => a.displayName.compareTo(b.displayName));
+    return list;
+  }
+
+  @override
+  Future<AppUser?> getUserById(
+    String userId, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _users[userId];
+
+  @override
+  Future<bool> upsertGroupLww(
+    ExpenseGroup group, {
+    DatabaseExecutor? executor,
+  }) async {
+    final existing = _groups[group.id];
+    if (existing != null) {
+      final currentHlc = HlcTimestamp.parse(existing.hlcTimestamp);
+      final incomingHlc = HlcTimestamp.parse(group.hlcTimestamp);
+      if (incomingHlc.compareTo(currentHlc) <= 0) return false;
+    }
+    _groups[group.id] = group;
+    return true;
+  }
+
+  @override
+  Future<List<ExpenseGroup>> getGroups({DatabaseExecutor? executor}) async {
+    final list = _groups.values.toList()
+      ..sort((a, b) => b.createdAtMillis.compareTo(a.createdAtMillis));
+    return list;
+  }
+
+  @override
+  Future<ExpenseGroup?> getGroupById(
+    String groupId, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _groups[groupId];
+
+  @override
+  Future<bool> upsertExpenseLww(
+    Expense expense, {
+    DatabaseExecutor? executor,
+  }) async {
+    final existing = _expenses[expense.id];
+    if (existing != null) {
+      final currentHlc = HlcTimestamp.parse(existing.hlcTimestamp);
+      final incomingHlc = HlcTimestamp.parse(expense.hlcTimestamp);
+      if (incomingHlc.compareTo(currentHlc) <= 0) return false;
+    }
+    _expenses[expense.id] = expense;
+    return true;
+  }
+
+  @override
+  Future<List<Expense>> getExpenses({
+    String? groupId,
+    DatabaseExecutor? executor,
+  }) async {
+    final list = _expenses.values
+        .where((e) => groupId == null || e.groupId == groupId)
+        .toList()
+      ..sort((a, b) => b.expenseDateMillis.compareTo(a.expenseDateMillis));
+    return list;
+  }
+
+  @override
+  Future<bool> upsertSettlementLww(
+    Settlement settlement, {
+    DatabaseExecutor? executor,
+  }) async {
+    final existing = _settlements[settlement.id];
+    if (existing != null) {
+      final currentHlc = HlcTimestamp.parse(existing.hlcTimestamp);
+      final incomingHlc = HlcTimestamp.parse(settlement.hlcTimestamp);
+      if (incomingHlc.compareTo(currentHlc) <= 0) return false;
+    }
+    _settlements[settlement.id] = settlement;
+    return true;
+  }
+
+  @override
+  Future<List<Settlement>> getSettlements({
+    String? groupId,
+    DatabaseExecutor? executor,
+  }) async {
+    final list = _settlements.values
+        .where((s) => groupId == null || s.groupId == groupId)
+        .toList()
+      ..sort((a, b) => b.settledAtMillis.compareTo(a.settledAtMillis));
+    return list;
+  }
+
+  @override
+  Future<void> enqueueOutbox(
+    SyncOperation op, {
+    DatabaseExecutor? executor,
+  }) async {
+    _outbox[op.opId] = op;
+  }
+
+  @override
+  Future<List<SyncOperation>> getPendingOutbox({
+    String? groupId,
+    DatabaseExecutor? executor,
+  }) async {
+    final list = _outbox.values
+        .where((op) => groupId == null || op.groupId == groupId)
+        .toList()
+      ..sort((a, b) => a.hlcTimestamp.compareTo(b.hlcTimestamp));
+    return list;
+  }
+
+  @override
+  Future<void> clearOutboxIds(
+    List<String> opIds, {
+    DatabaseExecutor? executor,
+  }) async {
+    for (final id in opIds) {
+      _outbox.remove(id);
+    }
+  }
+
+  @override
+  Future<bool> hasAppliedOp(
+    String opId, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _appliedOps.contains(opId);
+
+  @override
+  Future<void> markOpApplied(
+    String opId,
+    String groupId, {
+    DatabaseExecutor? executor,
+  }) async {
+    _appliedOps.add(opId);
+  }
+
+  @override
+  Future<void> upsertSyncCursor(
+    SyncCursorRecord cursor, {
+    DatabaseExecutor? executor,
+  }) async {
+    _cursors[(cursor.groupId, cursor.fileId)] = cursor;
+  }
+
+  @override
+  Future<List<SyncCursorRecord>> getSyncCursors(
+    String groupId, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _cursors.values.where((c) => c.groupId == groupId).toList();
+
+  @override
+  Future<Map<String, RemoteCursorState>> getRemoteCursorMap(
+    String groupId, {
+    DatabaseExecutor? executor,
+  }) async {
+    final records = await getSyncCursors(groupId, executor: executor);
+    return {for (final r in records) r.fileId: r.toRemoteCursorState()};
+  }
+
+  @override
+  Future<void> deleteSyncCursor(
+    String groupId,
+    String fileId, {
+    DatabaseExecutor? executor,
+  }) async {
+    _cursors.remove((groupId, fileId));
+  }
+
+  @override
+  Future<void> deleteSyncCursorsForGroup(
+    String groupId, {
+    DatabaseExecutor? executor,
+  }) async {
+    _cursors.removeWhere((k, _) => k.$1 == groupId);
+  }
+
+  @override
+  Future<String?> getSetting(
+    String key, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _settings[key];
+
+  @override
+  Future<void> setSetting(
+    String key,
+    String value, {
+    DatabaseExecutor? executor,
+  }) async {
+    _settings[key] = value;
+  }
+
+  @override
+  Future<void> deleteSetting(
+    String key, {
+    DatabaseExecutor? executor,
+  }) async {
+    _settings.remove(key);
+  }
+
+  @override
+  Future<HlcTimestamp?> getMaxHlcTimestamp({DatabaseExecutor? executor}) async {
+    HlcTimestamp? maxHlc;
+    void consider(String raw) {
+      final parsed = HlcTimestamp.parse(raw);
+      if (maxHlc == null || parsed.compareTo(maxHlc!) > 0) {
+        maxHlc = parsed;
+      }
+    }
+
+    for (final g in _groups.values) {
+      consider(g.hlcTimestamp);
+    }
+    for (final e in _expenses.values) {
+      consider(e.hlcTimestamp);
+    }
+    for (final s in _settlements.values) {
+      consider(s.hlcTimestamp);
+    }
+    for (final o in _outbox.values) {
+      consider(o.hlcTimestamp);
+    }
+    return maxHlc;
+  }
+
+  @override
+  Future<LocalMeRecordCounts> countLocalMeRecords({
+    DatabaseExecutor? executor,
+  }) async {
+    const localId = LocalDatabase.localFallbackUserId;
+    final groupCount =
+        _groups.values.where((g) => g.memberIds.contains(localId)).length;
+    final expenseCount = _expenses.values.where((e) {
+      return e.updatedBy == localId ||
+          e.payers.any((p) => p.userId == localId) ||
+          e.splits.any((s) => s.userId == localId);
+    }).length;
+    final settlementCount = _settlements.values.where((s) {
+      return s.fromUserId == localId ||
+          s.toUserId == localId ||
+          s.updatedBy == localId;
+    }).length;
+    final outboxCount = _outbox.values.where((op) {
+      return op.authorId == localId ||
+          jsonEncode(op.toJson()).contains('"$localId"');
+    }).length;
+    return LocalMeRecordCounts(
+      groupCount: groupCount,
+      expenseCount: expenseCount,
+      settlementCount: settlementCount,
+      outboxCount: outboxCount,
+    );
+  }
 }
 
 Future<void> _settleFfi(
   WidgetTester tester, {
   FutureOr<bool> Function()? until,
 }) async {
-  await tester.pump();
-  await tester.runAsync(() async {
-    final deadline = DateTime.now().add(const Duration(seconds: 3));
-    await Future<void>.delayed(const Duration(milliseconds: 30));
-    while (until != null && !(await until()) && DateTime.now().isBefore(deadline)) {
-      await Future<void>.delayed(const Duration(milliseconds: 15));
-    }
-  });
+  for (var i = 0; i < 20; i++) {
+    await tester.pump();
+    if (until == null || await until()) break;
+  }
   await tester.pumpAndSettle();
 }
 
@@ -342,8 +527,12 @@ Finder _textFieldWithLabel(String label) {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  sqfliteFfiInit();
-  databaseFactory = databaseFactoryFfi;
+  const appLinksMessagesChannel = MethodChannel('com.llfbandit.app_links/messages');
+  const appLinksEventsChannel = MethodChannel('com.llfbandit.app_links/events');
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(appLinksMessagesChannel, (call) async => null);
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(appLinksEventsChannel, (call) async => null);
 
   const alice = AppUser(
     id: 'alice@example.com',
@@ -361,31 +550,21 @@ void main() {
     displayName: 'Charlie',
   );
 
-  Future<({Database rawDb, LocalDatabase localDb, _FakeWidgetSyncRepository sync})>
+  Future<({LocalDatabase localDb, _FakeWidgetSyncRepository sync})>
       createHarness(
     WidgetTester tester, {
     AppUser? currentUser = alice,
     Future<void> Function(LocalDatabase db)? seed,
   }) async {
-    final opened = await tester.runAsync(() async {
-      final res = await _openInMemoryDb();
-      await res.localDb.upsertUser(alice);
-      await res.localDb.upsertUser(bob);
-      await res.localDb.upsertUser(charlie);
-      if (seed != null) {
-        await seed(res.localDb);
-      }
-      return res;
-    });
+    final localDb = _InMemoryLocalDatabase();
+    await localDb.upsertUser(alice);
+    await localDb.upsertUser(bob);
+    await localDb.upsertUser(charlie);
+    if (seed != null) {
+      await seed(localDb);
+    }
     final sync = _FakeWidgetSyncRepository(user: currentUser);
-    addTearDown(() async {
-      await tester.runAsync(() => opened!.rawDb.close());
-    });
-    return (
-      rawDb: opened!.rawDb,
-      localDb: opened.localDb,
-      sync: sync,
-    );
+    return (localDb: localDb, sync: sync);
   }
 
   void setLargeViewport(WidgetTester tester) {
@@ -778,11 +957,9 @@ void main() {
         final container = ProviderScope.containerOf(
           tester.element(find.byType(GroupDetailScreen)),
         );
-        await tester.runAsync(
-          () => container
-              .read(ledgerProvider.notifier)
-              .updateGroup(group.copyWith(simplifyDebts: false)),
-        );
+        await container
+            .read(ledgerProvider.notifier)
+            .updateGroup(group.copyWith(simplifyDebts: false));
         await _settleFfi(tester);
 
         expect(find.text('Direct Pairwise Balances'), findsOneWidget);
@@ -915,9 +1092,8 @@ void main() {
           find.text(r'Payers sum ($20.00) must equal $30.00'),
           findsOneWidget,
         );
-        final beforeSave = await tester.runAsync(
-          () => harness.localDb.getExpenses(groupId: group.id),
-        );
+        final beforeSave =
+            await harness.localDb.getExpenses(groupId: group.id);
         expect(beforeSave, isEmpty);
 
         // Test overpaid live warning, then fix to exact $30.00 and add Notes.
@@ -944,10 +1120,8 @@ void main() {
           },
         );
 
-        final saved = await tester.runAsync(
-          () => harness.localDb.getExpenses(groupId: group.id),
-        );
-        expect(saved!.single.title, 'Groceries');
+        final saved = await harness.localDb.getExpenses(groupId: group.id);
+        expect(saved.single.title, 'Groceries');
         expect(saved.single.amountMinor, 3000);
         expect(saved.single.notes, 'Organic produce');
         expect(saved.single.payers.length, 2);
@@ -1078,10 +1252,8 @@ void main() {
           },
         );
 
-        final updated = await tester.runAsync(
-          () => harness.localDb.getExpenses(groupId: group.id),
-        );
-        expect(updated!.single.id, existingExpense.id);
+        final updated = await harness.localDb.getExpenses(groupId: group.id);
+        expect(updated.single.id, existingExpense.id);
         expect(updated.single.title, 'Updated Cabin');
         expect(updated.single.notes, 'Late checkout');
         expect(updated.single.amountMinor, 5000);
@@ -1184,9 +1356,8 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Amount must be greater than zero'), findsOneWidget);
 
-        final noneSaved = await tester.runAsync(
-          () => harness.localDb.getSettlements(groupId: group.id),
-        );
+        final noneSaved =
+            await harness.localDb.getSettlements(groupId: group.id);
         expect(noneSaved, isEmpty);
 
         // Valid settlement succeeds and persists.
@@ -1205,10 +1376,8 @@ void main() {
           },
         );
 
-        final saved = await tester.runAsync(
-          () => harness.localDb.getSettlements(groupId: group.id),
-        );
-        expect(saved!.single.fromUserId, 'alice@example.com');
+        final saved = await harness.localDb.getSettlements(groupId: group.id);
+        expect(saved.single.fromUserId, 'alice@example.com');
         expect(saved.single.toUserId, 'bob@example.com');
         expect(saved.single.amountMinor, 1250);
         expect(saved.single.note, 'Paid via cash');
