@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -7,6 +9,7 @@ import '../domain/money.dart';
 import '../state/ledger_providers.dart';
 import 'add_expense_sheet.dart';
 import 'display_name_helper.dart';
+import 'receipt_viewer_screen.dart';
 
 /// Bottom sheet showing full breakdown of an expense with Edit & Delete actions.
 class ExpenseDetailSheet extends ConsumerWidget {
@@ -43,7 +46,9 @@ class ExpenseDetailSheet extends ConsumerWidget {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Delete Expense?'),
-        content: Text('Delete "${target.title}"? This will update balances for all members.'),
+        content: Text(
+          'Delete "${target.title}"? This will update balances for all members.',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -89,6 +94,71 @@ class ExpenseDetailSheet extends ConsumerWidget {
     );
   }
 
+  Widget? _buildFxSnapshotCard(BuildContext context, Expense liveExpense) {
+    final rateMicros = liveExpense.fxRateMicros;
+    final quoteCurrency = liveExpense.fxQuoteCurrency?.trim().toUpperCase();
+    if (rateMicros == null ||
+        rateMicros <= 0 ||
+        quoteCurrency == null ||
+        quoteCurrency.isEmpty) {
+      return null;
+    }
+
+    final baseCurrency =
+        (liveExpense.fxBaseCurrency?.trim().isNotEmpty ?? false)
+            ? liveExpense.fxBaseCurrency!.trim().toUpperCase()
+            : liveExpense.currency.trim().toUpperCase();
+    final convertedMinor = Money.convertWithMicros(
+      amountMinor: liveExpense.amountMinor,
+      fromCurrency: baseCurrency,
+      toCurrency: quoteCurrency,
+      fxRateMicros: rateMicros,
+    );
+    final convertedFormatted = Money(
+      minorUnits: convertedMinor,
+      currency: quoteCurrency,
+    ).format();
+    final rateText = Money.formatFxRateMicros(rateMicros);
+    final dateSuffix = (liveExpense.fxRateDate != null &&
+            liveExpense.fxRateDate!.trim().isNotEmpty)
+        ? ' (${liveExpense.fxRateDate!.trim()})'
+        : '';
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            Icon(
+              Icons.currency_exchange,
+              size: 20,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Converted: $convertedFormatted',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '1 $baseCurrency = $rateText $quoteCurrency$dateSuffix',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(ledgerProvider);
@@ -112,6 +182,7 @@ class ExpenseDetailSheet extends ConsumerWidget {
     final categoryLabel = liveExpense.category.trim().isEmpty
         ? 'General'
         : liveExpense.category.trim();
+    final fxCard = _buildFxSnapshotCard(context, liveExpense);
 
     return SafeArea(
       child: Padding(
@@ -153,9 +224,17 @@ class ExpenseDetailSheet extends ConsumerWidget {
                   ),
                 ],
               ),
+              if (fxCard != null) ...[
+                const SizedBox(height: 14),
+                fxCard,
+              ],
+              if (liveExpense.hasReceipt) ...[
+                const SizedBox(height: 14),
+                _ExpenseReceiptCard(expense: liveExpense),
+              ],
               if (liveExpense.notes != null &&
                   liveExpense.notes!.trim().isNotEmpty) ...[
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
                 Card(
                   child: Padding(
                     padding: const EdgeInsets.all(12),
@@ -241,6 +320,143 @@ class ExpenseDetailSheet extends ConsumerWidget {
                     ),
                   ),
                 ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ExpenseReceiptCard extends ConsumerStatefulWidget {
+  const _ExpenseReceiptCard({required this.expense});
+
+  final Expense expense;
+
+  @override
+  ConsumerState<_ExpenseReceiptCard> createState() =>
+      _ExpenseReceiptCardState();
+}
+
+class _ExpenseReceiptCardState extends ConsumerState<_ExpenseReceiptCard> {
+  String? _cachedPath;
+
+  @override
+  void initState() {
+    super.initState();
+    _lookupCachedThumbnail();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ExpenseReceiptCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.expense.receiptLocalId != widget.expense.receiptLocalId ||
+        oldWidget.expense.receiptDriveFileId !=
+            widget.expense.receiptDriveFileId) {
+      _cachedPath = null;
+      _lookupCachedThumbnail();
+    }
+  }
+
+  Future<void> _lookupCachedThumbnail() async {
+    final service = ref.read(ledgerProvider.notifier).receiptService;
+    final candidates = <String?>[
+      widget.expense.receiptLocalId,
+      widget.expense.receiptDriveFileId,
+    ];
+    for (final key in candidates) {
+      final trimmed = key?.trim();
+      if (trimmed == null || trimmed.isEmpty) continue;
+      try {
+        final path = await service.getCachedReceiptPath(trimmed);
+        if (!mounted) return;
+        if (path != null) {
+          setState(() => _cachedPath = path);
+          return;
+        }
+      } catch (_) {
+        // Ignore cache lookup failure; viewer handles Drive download & retry.
+      }
+    }
+  }
+
+  void _openViewer() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ReceiptViewerScreen(
+          expense: widget.expense,
+          initialLocalPath: _cachedPath,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final isSyncedToDrive = widget.expense.receiptDriveFileId != null &&
+        widget.expense.receiptDriveFileId!.trim().isNotEmpty;
+    final statusText = isSyncedToDrive
+        ? 'Stored in your Drive'
+        : 'Pending upload — will sync when online';
+    final hasLocalThumb =
+        _cachedPath != null && File(_cachedPath!).existsSync();
+
+    return Card(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: _openViewer,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: hasLocalThumb
+                    ? Image.file(
+                        File(_cachedPath!),
+                        width: 48,
+                        height: 48,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => Container(
+                          width: 48,
+                          height: 48,
+                          color: scheme.surfaceContainerHighest,
+                          child: const Icon(Icons.receipt_long),
+                        ),
+                      )
+                    : Container(
+                        width: 48,
+                        height: 48,
+                        color: scheme.surfaceContainerHighest,
+                        child: const Icon(Icons.receipt_long),
+                      ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Receipt',
+                      style: textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      statusText,
+                      style: textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: _openViewer,
+                icon: const Icon(Icons.fullscreen, size: 18),
+                label: const Text('View'),
               ),
             ],
           ),

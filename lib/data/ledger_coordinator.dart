@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
@@ -5,6 +7,7 @@ import '../domain/hlc.dart';
 import '../domain/models.dart';
 import 'google_drive_sync_repository.dart';
 import 'local_database.dart';
+import 'receipt_service.dart';
 import 'sync_repository.dart';
 
 /// Coordinates local-first writes, HLC ordering, validation, and remote sync.
@@ -12,11 +15,14 @@ class LedgerCoordinator {
   LedgerCoordinator({
     required this.localDb,
     required this.syncRepo,
+    ReceiptService? receiptService,
     Uuid? uuid,
-  }) : _uuid = uuid ?? const Uuid();
+  })  : receiptService = receiptService ?? ReceiptService(),
+        _uuid = uuid ?? const Uuid();
 
   final LocalDatabase localDb;
   final SyncRepository syncRepo;
+  final ReceiptService receiptService;
   final Uuid _uuid;
 
   HlcTimestamp? _clock;
@@ -294,6 +300,76 @@ class LedgerCoordinator {
     }
   }
 
+  String? _normalizeOptionalCurrency(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim().toUpperCase();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  String? _normalizeOptionalText(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  /// Compresses and caches a receipt photo locally on-device for offline access.
+  Future<StoredReceipt> attachReceiptToCache(
+    String sourcePath, {
+    String? receiptLocalId,
+  }) {
+    return receiptService.prepareAndCacheReceipt(
+      sourcePath,
+      receiptLocalId: receiptLocalId,
+    );
+  }
+
+  Future<String?> _resolvePendingReceiptPath({
+    required String? receiptLocalId,
+    required String? receiptLocalPath,
+  }) async {
+    final normalizedId = _normalizeOptionalText(receiptLocalId);
+    if (normalizedId == null) return null;
+    final normalizedPath = _normalizeOptionalText(receiptLocalPath);
+    if (normalizedPath != null) return normalizedPath;
+    return receiptService.getCachedReceiptPath(normalizedId);
+  }
+
+  Future<void> _enqueueReceiptIfNeeded({
+    required Expense expense,
+    required String? resolvedReceiptPath,
+    required DatabaseExecutor executor,
+  }) async {
+    final receiptId = _normalizeOptionalText(expense.receiptLocalId);
+    if (receiptId == null || expense.isDeleted) return;
+    if (_normalizeOptionalText(expense.receiptDriveFileId) != null) return;
+    if (resolvedReceiptPath == null || resolvedReceiptPath.isEmpty) return;
+
+    final existing = await localDb.getReceiptUploadRecord(
+      receiptId,
+      executor: executor,
+    );
+    if (existing != null &&
+        existing.status == 'uploaded' &&
+        existing.localPath == resolvedReceiptPath) {
+      return;
+    }
+
+    await localDb.enqueueReceiptUpload(
+      ReceiptUploadRecord(
+        receiptId: receiptId,
+        expenseId: expense.id,
+        groupId: expense.groupId,
+        localPath: resolvedReceiptPath,
+        status: 'pending',
+        retryCount: existing?.retryCount ?? 0,
+        driveFileId: null,
+        createdAtMillis: existing?.createdAtMillis ??
+            DateTime.now().toUtc().millisecondsSinceEpoch,
+      ),
+      executor: executor,
+    );
+  }
+
   Future<Expense> recordExpense({
     required String groupId,
     required String title,
@@ -307,14 +383,35 @@ class LedgerCoordinator {
     int? expenseDateMillis,
     String? notes,
     String? authorDisplayName,
+    String? fxBaseCurrency,
+    String? fxQuoteCurrency,
+    int? fxRateMicros,
+    String? fxRateDate,
+    String? receiptLocalId,
+    String? receiptLocalPath,
+    String? receiptDriveFileId,
+    ItemizedReceiptPayload? itemizedPayload,
+    String? recurringRuleId,
   }) async {
     _validateExpenseAmounts(
       amountMinor: amountMinor,
       payers: payers,
       splits: splits,
     );
+    if (fxRateMicros != null && fxRateMicros <= 0) {
+      throw ArgumentError.value(
+        fxRateMicros,
+        'fxRateMicros',
+        'FX rate micros must be positive',
+      );
+    }
 
     final normalizedAuthor = authorId.trim().toLowerCase();
+    final normalizedReceiptId = _normalizeOptionalText(receiptLocalId);
+    final resolvedReceiptPath = await _resolvePendingReceiptPath(
+      receiptLocalId: normalizedReceiptId,
+      receiptLocalPath: receiptLocalPath,
+    );
     final hlc = await _nextHlc(normalizedAuthor);
     final expense = Expense(
       id: _uuid.v4(),
@@ -331,12 +428,26 @@ class LedgerCoordinator {
       updatedBy: normalizedAuthor,
       hlcTimestamp: hlc,
       notes: notes,
+      receiptDriveFileId: _normalizeOptionalText(receiptDriveFileId),
+      fxBaseCurrency: _normalizeOptionalCurrency(fxBaseCurrency),
+      fxQuoteCurrency: _normalizeOptionalCurrency(fxQuoteCurrency),
+      fxRateMicros: fxRateMicros,
+      fxRateDate: _normalizeOptionalText(fxRateDate),
+      receiptLocalId: normalizedReceiptId,
+      itemizedPayload: itemizedPayload,
+      recurringRuleId: recurringRuleId,
     );
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertExpenseLww(expense, executor: txn);
+      await _enqueueReceiptIfNeeded(
+        expense: expense,
+        resolvedReceiptPath: resolvedReceiptPath,
+        executor: txn,
+      );
       await _enqueueLocalOp(
         SyncOperation(
+          schemaVersion: SyncOperation.schemaVersionForExpense(expense),
           opId: _uuid.v4(),
           groupId: groupId,
           authorId: normalizedAuthor,
@@ -355,26 +466,48 @@ class LedgerCoordinator {
     required Expense updatedExpense,
     required String authorId,
     String? authorDisplayName,
+    String? receiptLocalPath,
   }) async {
     _validateExpenseAmounts(
       amountMinor: updatedExpense.amountMinor,
       payers: updatedExpense.payers,
       splits: updatedExpense.splits,
     );
+    if (updatedExpense.fxRateMicros != null &&
+        updatedExpense.fxRateMicros! <= 0) {
+      throw ArgumentError.value(
+        updatedExpense.fxRateMicros,
+        'fxRateMicros',
+        'FX rate micros must be positive',
+      );
+    }
 
     final normalizedAuthor = authorId.trim().toLowerCase();
+    final resolvedReceiptPath = await _resolvePendingReceiptPath(
+      receiptLocalId: updatedExpense.receiptLocalId,
+      receiptLocalPath: receiptLocalPath,
+    );
     final hlc = await _nextHlc(normalizedAuthor);
     final expense = updatedExpense.copyWith(
       title: updatedExpense.title.trim(),
       currency: updatedExpense.currency.toUpperCase(),
       updatedBy: normalizedAuthor,
       hlcTimestamp: hlc,
+      fxBaseCurrency: _normalizeOptionalCurrency(updatedExpense.fxBaseCurrency),
+      fxQuoteCurrency:
+          _normalizeOptionalCurrency(updatedExpense.fxQuoteCurrency),
     );
 
     await localDb.runInTransaction((txn) async {
       await localDb.upsertExpenseLww(expense, executor: txn);
+      await _enqueueReceiptIfNeeded(
+        expense: expense,
+        resolvedReceiptPath: resolvedReceiptPath,
+        executor: txn,
+      );
       await _enqueueLocalOp(
         SyncOperation(
+          schemaVersion: SyncOperation.schemaVersionForExpense(expense),
           opId: _uuid.v4(),
           groupId: expense.groupId,
           authorId: normalizedAuthor,
@@ -408,6 +541,7 @@ class LedgerCoordinator {
       await localDb.upsertExpenseLww(tombstone, executor: txn);
       await _enqueueLocalOp(
         SyncOperation(
+          schemaVersion: SyncOperation.schemaVersionForExpense(tombstone),
           opId: _uuid.v4(),
           groupId: tombstone.groupId,
           authorId: normalizedAuthor,
@@ -774,11 +908,165 @@ class LedgerCoordinator {
       );
     }
 
+    // 3. Flush pending offline receipt uploads and emit updated expense ops.
+    uploaded += await _flushPendingReceiptUploads(user);
+
     return SyncReport(
       uploadedOps: uploaded,
       downloadedOps: downloaded,
       syncedAtMillis: DateTime.now().toUtc().millisecondsSinceEpoch,
     );
+  }
+
+  /// Ensures a receipt image for [expense] is cached locally, downloading from
+  /// remote Drive storage on demand when missing locally.
+  Future<String?> ensureReceiptDownloaded(Expense expense) async {
+    final localId = _normalizeOptionalText(expense.receiptLocalId);
+    final remoteFileId = _normalizeOptionalText(expense.receiptDriveFileId);
+
+    if (localId != null) {
+      final cachedPath = await receiptService.getCachedReceiptPath(localId);
+      if (cachedPath != null) return cachedPath;
+
+      final queued = await localDb.getReceiptUploadRecord(localId);
+      if (queued != null && queued.localPath.isNotEmpty) {
+        final queuedFile = File(queued.localPath);
+        if (await queuedFile.exists() && await queuedFile.length() > 0) {
+          return queuedFile.path;
+        }
+      }
+    }
+
+    if (remoteFileId != null) {
+      final cachedByRemote =
+          await receiptService.getCachedReceiptPath(remoteFileId);
+      if (cachedByRemote != null) return cachedByRemote;
+    } else {
+      return null;
+    }
+
+    final bytes = await syncRepo.downloadReceipt(remoteFileId: remoteFileId);
+    if (bytes.isEmpty) return null;
+
+    final cacheKey = localId ?? remoteFileId;
+    final stored = await receiptService.cacheDownloadedReceipt(cacheKey, bytes);
+    return stored.localPath;
+  }
+
+  Future<int> _flushPendingReceiptUploads(AppUser user) async {
+    final pending = await localDb.getPendingReceiptUploads();
+    if (pending.isEmpty) return 0;
+
+    final normalizedUserId = user.id.trim().toLowerCase();
+    final groupCache = <String, ExpenseGroup?>{};
+    final expensesByGroupCache = <String, Map<String, Expense>>{};
+    var uploadedOps = 0;
+
+    for (final record in pending) {
+      final group = groupCache.containsKey(record.groupId)
+          ? groupCache[record.groupId]
+          : groupCache[record.groupId] =
+              await localDb.getGroupById(record.groupId);
+      if (group == null ||
+          group.memberIds.contains(LocalDatabase.localFallbackUserId) ||
+          group.driveFolderId == null ||
+          group.driveFolderId!.isEmpty) {
+        continue;
+      }
+
+      final file = File(record.localPath);
+      if (!await file.exists()) {
+        continue;
+      }
+      final jpegBytes = await file.readAsBytes();
+      if (jpegBytes.isEmpty) {
+        continue;
+      }
+
+      final groupExpenses = expensesByGroupCache.putIfAbsent(
+        record.groupId,
+        () => <String, Expense>{},
+      );
+      if (groupExpenses.isEmpty) {
+        final list = await localDb.getExpenses(groupId: record.groupId);
+        for (final exp in list) {
+          groupExpenses[exp.id] = exp;
+        }
+      }
+      final expense = groupExpenses[record.expenseId];
+      if (expense == null ||
+          expense.isDeleted ||
+          expense.receiptLocalId != record.receiptId) {
+        continue;
+      }
+
+      final existingDriveId = _normalizeOptionalText(expense.receiptDriveFileId);
+      if (existingDriveId != null) {
+        await localDb.markReceiptUploaded(
+          receiptId: record.receiptId,
+          driveFileId: existingDriveId,
+        );
+        continue;
+      }
+
+      final String driveFileId;
+      try {
+        driveFileId = await syncRepo.uploadReceipt(
+          remoteContainerId: group.driveFolderId!,
+          receiptId: record.receiptId,
+          jpegBytes: jpegBytes,
+        );
+      } catch (_) {
+        await localDb.markReceiptUploadFailed(
+          receiptId: record.receiptId,
+          retryCount: record.retryCount + 1,
+        );
+        continue;
+      }
+
+      final hlc = await _nextHlc(normalizedUserId);
+      final updatedExpense = expense.copyWith(
+        receiptDriveFileId: driveFileId,
+        receiptLocalId: expense.receiptLocalId ?? record.receiptId,
+        updatedBy: normalizedUserId,
+        hlcTimestamp: hlc,
+      );
+      final op = SyncOperation(
+        schemaVersion: SyncOperation.schemaVersionForExpense(updatedExpense),
+        opId: _uuid.v4(),
+        groupId: updatedExpense.groupId,
+        authorId: normalizedUserId,
+        authorDisplayName: user.displayName,
+        hlcTimestamp: hlc,
+        type: SyncOpType.upsertExpense,
+        payload: updatedExpense.toJson(),
+      );
+
+      await localDb.runInTransaction((txn) async {
+        await localDb.markReceiptUploaded(
+          receiptId: record.receiptId,
+          driveFileId: driveFileId,
+          executor: txn,
+        );
+        await localDb.upsertExpenseLww(updatedExpense, executor: txn);
+        await _enqueueLocalOp(op, txn);
+      });
+      groupExpenses[updatedExpense.id] = updatedExpense;
+
+      try {
+        await syncRepo.pushOperations(
+          remoteContainerId: group.driveFolderId!,
+          authorId: user.id,
+          operations: [op],
+        );
+        await localDb.clearOutboxIds([op.opId]);
+        uploadedOps++;
+      } catch (_) {
+        // Op remains in sync_outbox for retry on the next syncAll() pass.
+      }
+    }
+
+    return uploadedOps;
   }
 
   Future<void> _reconcileOfflineInvites({
@@ -943,6 +1231,7 @@ class LedgerCoordinator {
     for (final exp in expenses) {
       await localDb.enqueueOutbox(
         SyncOperation(
+          schemaVersion: SyncOperation.schemaVersionForExpense(exp),
           opId: _uuid.v4(),
           groupId: groupId,
           authorId: localNodeId,
@@ -975,7 +1264,7 @@ class LedgerCoordinator {
   }
 
   Future<bool> _applyRemoteOp(SyncOperation op, String localNodeId) async {
-    if (op.schemaVersion != 1 && op.schemaVersion != 2) {
+    if (!op.isSupportedSchemaVersion) {
       return false;
     }
     if (op.opId.trim().isEmpty ||
@@ -1067,6 +1356,9 @@ class LedgerCoordinator {
               return false;
             }
             if (op.type == SyncOpType.deleteExpense && !expense.isDeleted) {
+              return false;
+            }
+            if (expense.fxRateMicros != null && expense.fxRateMicros! <= 0) {
               return false;
             }
             await localDb.upsertExpenseLww(expense, executor: txn);

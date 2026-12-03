@@ -28,11 +28,156 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
   final TextEditingController _searchController = TextEditingController();
   String _selectedCategory = 'All';
   DateRangePreset _datePreset = DateRangePreset.all;
+  bool _convertToDefaultCurrency = false;
 
   @override
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  /// Converts [expenses] with locked FX snapshots targeting [targetCurrency]
+  /// into [targetCurrency], leaving items without a matching snapshot in
+  /// their native currency and returning the count of unconvertible items.
+  ({List<Expense> expenses, int unconvertibleCount}) _convertExpensesToTarget({
+    required List<Expense> expenses,
+    required List<Settlement> settlements,
+    required String targetCurrency,
+  }) {
+    final normalizedTarget = targetCurrency.trim().toUpperCase();
+    var unconvertibleCount = 0;
+    final converted = <Expense>[];
+
+    for (final exp in expenses) {
+      final expCurrency = exp.currency.trim().toUpperCase();
+      if (expCurrency == normalizedTarget) {
+        converted.add(exp);
+        continue;
+      }
+
+      final rateMicros = exp.fxRateMicros;
+      final base = exp.fxBaseCurrency?.trim().toUpperCase();
+      final quote = exp.fxQuoteCurrency?.trim().toUpperCase();
+      final hasMatchingSnapshot = rateMicros != null &&
+          rateMicros > 0 &&
+          quote == normalizedTarget &&
+          (base == null || base == expCurrency);
+      if (!hasMatchingSnapshot) {
+        unconvertibleCount++;
+        converted.add(exp);
+        continue;
+      }
+
+      final convertedTotal = Money.convertWithMicros(
+        amountMinor: exp.amountMinor,
+        fromCurrency: expCurrency,
+        toCurrency: normalizedTarget,
+        fxRateMicros: rateMicros,
+      );
+      if (convertedTotal <= 0) {
+        unconvertibleCount++;
+        converted.add(exp);
+        continue;
+      }
+
+      final convertedPayerAmounts = _convertPartitionedAmounts(
+        items: exp.payers
+            .map((p) => (userId: p.userId, minor: p.paidMinor))
+            .toList(),
+        convertedTotal: convertedTotal,
+        fromCurrency: expCurrency,
+        toCurrency: normalizedTarget,
+        fxRateMicros: rateMicros,
+      );
+      final convertedSplitAmounts = _convertPartitionedAmounts(
+        items: exp.splits
+            .map((s) => (userId: s.userId, minor: s.owedMinor))
+            .toList(),
+        convertedTotal: convertedTotal,
+        fromCurrency: expCurrency,
+        toCurrency: normalizedTarget,
+        fxRateMicros: rateMicros,
+      );
+
+      converted.add(
+        exp.copyWith(
+          amountMinor: convertedTotal,
+          currency: normalizedTarget,
+          payers: [
+            for (var i = 0; i < exp.payers.length; i++)
+              ExpensePayer(
+                userId: exp.payers[i].userId,
+                paidMinor: convertedPayerAmounts[i],
+              ),
+          ],
+          splits: [
+            for (var i = 0; i < exp.splits.length; i++)
+              ExpenseSplit(
+                userId: exp.splits[i].userId,
+                owedMinor: convertedSplitAmounts[i],
+                shareValue: exp.splits[i].shareValue,
+              ),
+          ],
+        ),
+      );
+    }
+
+    for (final s in settlements) {
+      if (s.currency.trim().toUpperCase() != normalizedTarget) {
+        unconvertibleCount++;
+      }
+    }
+
+    return (expenses: converted, unconvertibleCount: unconvertibleCount);
+  }
+
+  List<int> _convertPartitionedAmounts({
+    required List<({String userId, int minor})> items,
+    required int convertedTotal,
+    required String fromCurrency,
+    required String toCurrency,
+    required int fxRateMicros,
+  }) {
+    if (items.isEmpty) return const [];
+    final results = [
+      for (final item in items)
+        Money.convertWithMicros(
+          amountMinor: item.minor,
+          fromCurrency: fromCurrency,
+          toCurrency: toCurrency,
+          fxRateMicros: fxRateMicros,
+        ),
+    ];
+
+    var diff = convertedTotal - results.fold<int>(0, (sum, v) => sum + v);
+    if (diff == 0) return results;
+
+    final indices = List<int>.generate(items.length, (i) => i)
+      ..sort((a, b) {
+        final cmp = items[b].minor.compareTo(items[a].minor);
+        if (cmp != 0) return cmp;
+        return items[a].userId.compareTo(items[b].userId);
+      });
+
+    var guard = 0;
+    while (diff != 0 && guard < items.length * 4) {
+      var changed = false;
+      for (final idx in indices) {
+        if (diff == 0) break;
+        if (diff > 0) {
+          results[idx] += 1;
+          diff -= 1;
+          changed = true;
+        } else if (results[idx] > 0) {
+          results[idx] -= 1;
+          diff += 1;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+      guard++;
+    }
+    return results;
   }
 
   @override
@@ -53,15 +198,33 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
         .toList()
       ..sort((a, b) => b.settledAtMillis.compareTo(a.settledAtMillis));
 
+    final defaultCurrency = liveGroup.defaultCurrency.trim().toUpperCase().isEmpty
+        ? 'USD'
+        : liveGroup.defaultCurrency.trim().toUpperCase();
+    final hasForeignCurrency = groupExpenses.any(
+          (e) => e.currency.trim().toUpperCase() != defaultCurrency,
+        ) ||
+        groupSettlements.any(
+          (s) => s.currency.trim().toUpperCase() != defaultCurrency,
+        );
+    final convertEnabled = _convertToDefaultCurrency && hasForeignCurrency;
+    final conversionResult = convertEnabled
+        ? _convertExpensesToTarget(
+            expenses: groupExpenses,
+            settlements: groupSettlements,
+            targetCurrency: defaultCurrency,
+          )
+        : (expenses: groupExpenses, unconvertibleCount: 0);
+
     // Balances always run over all non-deleted expenses/settlements so search
     // or filter chips never mutate underlying debts.
     final transfers = liveGroup.simplifyDebts
         ? DebtSimplifier.simplify(
-            expenses: groupExpenses,
+            expenses: conversionResult.expenses,
             settlements: groupSettlements,
           )
         : DebtSimplifier.computeDirectPairwiseBalances(
-            expenses: groupExpenses,
+            expenses: conversionResult.expenses,
             settlements: groupSettlements,
           );
 
@@ -159,6 +322,16 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
                       ),
                     ],
                   ),
+                  if (hasForeignCurrency) ...[
+                    const SizedBox(height: 8),
+                    FilterChip(
+                      label: Text('Convert to $defaultCurrency'),
+                      selected: _convertToDefaultCurrency,
+                      onSelected: (selected) {
+                        setState(() => _convertToDefaultCurrency = selected);
+                      },
+                    ),
+                  ],
                   const SizedBox(height: 8),
                   if (transfers.isEmpty)
                     const Text('All settled up in this group!')
@@ -189,6 +362,17 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
                           ),
                         ),
                       ),
+                  if (convertEnabled &&
+                      conversionResult.unconvertibleCount > 0) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      '${conversionResult.unconvertibleCount} item(s) without a locked $defaultCurrency FX snapshot remain in native currency.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -285,10 +469,23 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
                   subtitle: Text(
                     'Paid by ${exp.payers.map((p) => DisplayNameHelper.resolveFromState(p.userId, state)).join(', ')} • ${exp.splitMode.name}',
                   ),
-                  trailing: Text(
-                    Money(minorUnits: exp.amountMinor, currency: exp.currency)
-                        .format(),
-                    style: Theme.of(context).textTheme.titleSmall,
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (exp.hasReceipt)
+                        const Padding(
+                          padding: EdgeInsets.only(right: 6),
+                          child: Tooltip(
+                            message: 'Has receipt',
+                            child: Icon(Icons.receipt_long, size: 18),
+                          ),
+                        ),
+                      Text(
+                        Money(minorUnits: exp.amountMinor, currency: exp.currency)
+                            .format(),
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                    ],
                   ),
                   onTap: () {
                     showModalBottomSheet<void>(

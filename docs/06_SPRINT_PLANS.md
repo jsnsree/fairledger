@@ -11,8 +11,8 @@
 | Sprint | Phase | Theme & Milestone | Tickets | Release Gate |
 | :--- | :--- | :--- | :--- | :--- |
 | **Sprint 0** | Pre-Dev | Product Plan, Feature Specs, ADRs, Tech Confirmation, Backlog & Audit *(Completed)* | `BA-001`, `BA-002`, `ARCH-001`, `ARCH-002`, `ARCH-003`, `QA-001` | Architecture & Planning Gate |
-| **Sprint 1** | Phase 1 | Core Sync Resolution (`drive.file`), Integrity, Edit/Delete & Friends Tab | `ARCH-101`, `ARCH-102`, `CORE-103`, `DOM-106`, `UI-104`, `UI-105`, `QA-107`, `QA-108`, `QA-109` | Core Sync & Editing Gate |
-| **Sprint 2** | Phase 1 | Search, Filtering, App Settings, Group Editing & MVP Soak | `CORE-201`, `UI-202`, `UI-203`, `UI-204`, `QA-205` | **Phase 1 MVP Release Gate** |
+| **Sprint 1** | Phase 1 | Core Sync Resolution (`drive.file`), Integrity, Edit/Delete & Friends Tab *(Code & CI Done; `QA-109` physical E2E pending)* | `ARCH-101`, `ARCH-102`, `CORE-103`, `DOM-106`, `UI-104`, `UI-105`, `QA-107`, `QA-108`, `QA-109` | Core Sync & Editing Gate |
+| **Sprint 2** | Phase 1 | Search, Filtering, App Settings, Group Editing & MVP Soak *(Completed — CI Run `47018401663`)* | `CORE-201`, `UI-202`, `UI-203`, `UI-204`, `QA-205` | **Phase 1 MVP Release Gate** *(Automated CI Passed)* |
 | **Sprint 3** | Phase 2 | Multi-Currency FX, Receipt Drive Upload & Free On-Device OCR | `ARCH-301`, `CORE-302`, `CORE-303`, `CORE-304`, `UI-305`, `QA-306` | FX/OCR Gate |
 | **Sprint 4** | Phase 2 | Itemized Splits, Recurring Bills, Charts & CSV/PDF/JSON Export | `DOM-401`, `CORE-402`, `CORE-403`, `UI-404`, `UI-405`, `QA-406` | **Phase 2 Feature-Complete Free Gate** |
 | **Sprint 5** | Phase 3 | Quick-Add Widgets, Local Reminders, UPI Deep Links & E2EE | `ARCH-501`, `CORE-502`, `UI-503`, `QA-504` | Privacy & Ecosystem Gate |
@@ -39,7 +39,7 @@
 
 ---
 
-### Sprint 1: Phase 1 MVP Core Part 1 — Sync Resolution, Data Integrity, Editing & Friends
+### Sprint 1: Phase 1 MVP Core Part 1 — Sync Resolution, Data Integrity, Editing & Friends *(Code & CI Done; `QA-109` Physical E2E Pending)*
 - **Sprint Goal:** Resolve the `drive.file` multi-user sync blocker, harden financial math & HLC clock seeding, implement `'local_me'` atomic migration, add 1-on-1 friend ledgers + `Friends` tab, and ship Expense Edit/Delete + Flexible Settle Up.
 - **Prerequisites / Entry Criteria:** Sprint 0 Exit Gate passed; Flutter SDK `3.19+` / Dart `3.3+` available on execution runner (`flutter pub get` succeeds).
 - **Ticket Allocation by Role:**
@@ -56,7 +56,7 @@
 
 ---
 
-### Sprint 2: Phase 1 MVP Completion — Search, Settings, Group Editing & MVP Gate
+### Sprint 2: Phase 1 MVP Completion — Search, Settings, Group Editing & MVP Gate *(Completed — CI Verified `d01b563`)*
 - **Sprint Goal:** Complete all remaining Phase 1 features (`FEAT-P1-10` search/filtering/settings, group editing UI, per-group balance cards, `_CloudTab` status polish) and clear the Phase 1 MVP Release Gate.
 - **Prerequisites / Entry Criteria:** Sprint 1 DoD met; `LedgerState` & SQLite v2 stable.
 - **Ticket Allocation by Role:**

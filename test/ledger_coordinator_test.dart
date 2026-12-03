@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:fairledger/data/google_drive_sync_repository.dart';
 import 'package:fairledger/data/ledger_coordinator.dart';
 import 'package:fairledger/data/local_database.dart';
+import 'package:fairledger/data/receipt_service.dart';
 import 'package:fairledger/data/sync_repository.dart';
 import 'package:fairledger/domain/debt_simplifier.dart';
 import 'package:fairledger/domain/hlc.dart';
 import 'package:fairledger/domain/models.dart';
 import 'package:fairledger/domain/split_calculator.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class FakeRemoteFile {
@@ -42,6 +45,7 @@ class FakeSyncRepository implements SyncRepository {
   final Map<String, String> folderByGroupId = {};
   final Map<String, ExpenseGroup> groupMetadataByFolder = {};
   final Map<String, Map<String, FakeRemoteFile>> filesByFolder = {};
+  final Map<String, Uint8List> receiptBytesByFileId = {};
   final List<String> sharedContainerIds = [];
 
   int ensureGroupContainerCalls = 0;
@@ -58,6 +62,10 @@ class FakeSyncRepository implements SyncRepository {
   void Function(String containerId, String fileId, int attempt)?
       onBeforeCasWrite;
   bool forcePermanentCasFailure = false;
+  bool failReceiptUpload = false;
+  final List<({String containerId, String receiptId, int byteLength})>
+      uploadedReceipts = [];
+  final List<String> downloadedReceiptFileIds = [];
 
   void setUser(AppUser? user) {
     _user = user;
@@ -378,7 +386,29 @@ class FakeSyncRepository implements SyncRepository {
     required String receiptId,
     required Uint8List jpegBytes,
   }) async {
-    return 'receipt-file-$receiptId';
+    if (failReceiptUpload) {
+      throw StateError('Simulated Drive receipt upload failure');
+    }
+    uploadedReceipts.add((
+      containerId: remoteContainerId,
+      receiptId: receiptId,
+      byteLength: jpegBytes.length,
+    ));
+    final fileId = 'receipt-file-$receiptId';
+    receiptBytesByFileId[fileId] = Uint8List.fromList(jpegBytes);
+    return fileId;
+  }
+
+  @override
+  Future<Uint8List> downloadReceipt({
+    required String remoteFileId,
+  }) async {
+    downloadedReceiptFileIds.add(remoteFileId);
+    final bytes = receiptBytesByFileId[remoteFileId];
+    if (bytes == null) {
+      throw StateError('Receipt not found: $remoteFileId');
+    }
+    return Uint8List.fromList(bytes);
   }
 }
 
@@ -428,7 +458,14 @@ Future<({Database rawDb, LocalDatabase localDb})> _openInMemoryDb() async {
             hlc_timestamp TEXT NOT NULL,
             notes TEXT,
             receipt_drive_file_id TEXT,
-            is_deleted INTEGER NOT NULL DEFAULT 0
+            is_deleted INTEGER NOT NULL DEFAULT 0,
+            fx_base_currency TEXT,
+            fx_quote_currency TEXT,
+            fx_rate_micros INTEGER,
+            fx_rate_date TEXT,
+            receipt_local_id TEXT,
+            itemized_json TEXT,
+            recurring_rule_id TEXT
           )
         ''');
         await db.execute('''
@@ -479,6 +516,45 @@ Future<({Database rawDb, LocalDatabase localDb})> _openInMemoryDb() async {
           CREATE TABLE IF NOT EXISTS app_settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS fx_rates (
+            base_currency TEXT NOT NULL,
+            quote_currency TEXT NOT NULL,
+            rate_date TEXT NOT NULL,
+            rate_micros INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            fetched_at_millis INTEGER NOT NULL,
+            PRIMARY KEY (base_currency, quote_currency, rate_date)
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS receipt_upload_queue (
+            receipt_id TEXT PRIMARY KEY,
+            expense_id TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            local_path TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            drive_file_id TEXT,
+            created_at_millis INTEGER NOT NULL
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS recurring_rules (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL,
+            owner_user_id TEXT NOT NULL,
+            frequency TEXT NOT NULL,
+            anchor_day INTEGER NOT NULL,
+            next_due_millis INTEGER NOT NULL,
+            end_millis INTEGER,
+            occurrence_index INTEGER NOT NULL DEFAULT 0,
+            template_json TEXT NOT NULL,
+            is_paused INTEGER NOT NULL DEFAULT 0,
+            is_deleted INTEGER NOT NULL DEFAULT 0,
+            hlc_timestamp TEXT NOT NULL
           )
         ''');
       },
@@ -1253,5 +1329,639 @@ void main() {
         }
       },
     );
+  });
+
+  group('Phase 2 SyncOperation schemaVersion 1 & 2 codec', () {
+    test('emits schemaVersion 1 for Phase 1 expenses and schemaVersion 2 for Phase 2 expenses', () async {
+      final group = await coordinator.createGroup(
+        name: 'Euro Trip',
+        category: GroupCategory.trip,
+        currency: 'USD',
+        creatorId: alice.id,
+        memberIds: const ['bob@example.com'],
+      );
+      await coordinator.syncAll();
+
+      final v1Exp = await coordinator.recordExpense(
+        groupId: group.id,
+        title: 'Water',
+        amountMinor: 200,
+        currency: 'USD',
+        category: 'Food & Drink',
+        splitMode: SplitMode.equal,
+        payers: const [ExpensePayer(userId: 'alice@example.com', paidMinor: 200)],
+        splits: const [
+          ExpenseSplit(userId: 'alice@example.com', owedMinor: 100),
+          ExpenseSplit(userId: 'bob@example.com', owedMinor: 100),
+        ],
+        authorId: alice.id,
+      );
+
+      final v2Exp = await coordinator.recordExpense(
+        groupId: group.id,
+        title: 'Museum',
+        amountMinor: 2000,
+        currency: 'EUR',
+        category: 'Entertainment',
+        splitMode: SplitMode.equal,
+        payers: const [ExpensePayer(userId: 'alice@example.com', paidMinor: 2000)],
+        splits: const [
+          ExpenseSplit(userId: 'alice@example.com', owedMinor: 1000),
+          ExpenseSplit(userId: 'bob@example.com', owedMinor: 1000),
+        ],
+        authorId: alice.id,
+        fxBaseCurrency: 'eur',
+        fxQuoteCurrency: 'usd',
+        fxRateMicros: 1085000,
+        fxRateDate: '2026-12-03',
+        receiptLocalId: 'rcpt-museum',
+        itemizedPayload: const ItemizedReceiptPayload(
+          items: [
+            ItemizedReceiptLine(
+              id: 'ticket-1',
+              name: 'Entry',
+              amountMinor: 2000,
+              assignedMemberIds: ['alice@example.com', 'bob@example.com'],
+            ),
+          ],
+        ),
+        recurringRuleId: 'rule-museum',
+      );
+
+      final outbox = await localDb.getPendingOutbox(groupId: group.id);
+      expect(outbox.length, 2);
+      final op1 = outbox.firstWhere((o) => o.payload['id'] == v1Exp.id);
+      final op2 = outbox.firstWhere((o) => o.payload['id'] == v2Exp.id);
+      expect(op1.schemaVersion, 1);
+      expect(op2.schemaVersion, 2);
+      expect(v2Exp.fxBaseCurrency, 'EUR');
+      expect(v2Exp.fxQuoteCurrency, 'USD');
+
+      // Remote pulls both legacy schemaVersion: 1 (omitting Phase 2 keys) and
+      // schemaVersion: 2 ops cleanly, while rejecting invalid fxRateMicros <= 0.
+      const legacyHlc = '0001733097600000-0001-bob@example.com';
+      const v2Hlc = '0001733097600000-0002-bob@example.com';
+      const badFxHlc = '0001733097600000-0003-bob@example.com';
+      fakeSync.addRemoteOpsFile(
+        containerId: group.driveFolderId!,
+        authorEmail: 'bob@example.com',
+        operations: [
+          SyncOperation(
+            schemaVersion: 1,
+            opId: 'op-remote-v1',
+            groupId: group.id,
+            authorId: 'bob@example.com',
+            hlcTimestamp: legacyHlc,
+            type: SyncOpType.upsertExpense,
+            payload: {
+              'id': 'exp-remote-v1',
+              'groupId': group.id,
+              'title': 'Legacy Espresso',
+              'amountMinor': 400,
+              'currency': 'USD',
+              'category': 'Food & Drink',
+              'expenseDateMillis': 1000,
+              'splitMode': 'equal',
+              'payers': [
+                {'userId': 'bob@example.com', 'paidMinor': 400},
+              ],
+              'splits': [
+                {'userId': 'alice@example.com', 'owedMinor': 200},
+                {'userId': 'bob@example.com', 'owedMinor': 200},
+              ],
+              'updatedBy': 'bob@example.com',
+              'hlcTimestamp': legacyHlc,
+              'isDeleted': false,
+            },
+          ),
+          SyncOperation(
+            schemaVersion: 2,
+            opId: 'op-remote-v2',
+            groupId: group.id,
+            authorId: 'bob@example.com',
+            hlcTimestamp: v2Hlc,
+            type: SyncOpType.upsertExpense,
+            payload: const Expense(
+              id: 'exp-remote-v2',
+              groupId: 'placeholder',
+              title: 'Gelato',
+              amountMinor: 1000,
+              currency: 'EUR',
+              category: 'Food & Drink',
+              expenseDateMillis: 2000,
+              splitMode: SplitMode.equal,
+              payers: [ExpensePayer(userId: 'bob@example.com', paidMinor: 1000)],
+              splits: [
+                ExpenseSplit(userId: 'alice@example.com', owedMinor: 500),
+                ExpenseSplit(userId: 'bob@example.com', owedMinor: 500),
+              ],
+              updatedBy: 'bob@example.com',
+              hlcTimestamp: v2Hlc,
+              fxBaseCurrency: 'EUR',
+              fxQuoteCurrency: 'USD',
+              fxRateMicros: 1085000,
+              fxRateDate: '2026-12-03',
+              receiptLocalId: 'rcpt-gelato',
+            ).copyWith(groupId: group.id).toJson(),
+          ),
+          SyncOperation(
+            schemaVersion: 2,
+            opId: 'op-bad-fx',
+            groupId: group.id,
+            authorId: 'bob@example.com',
+            hlcTimestamp: badFxHlc,
+            type: SyncOpType.upsertExpense,
+            payload: const Expense(
+              id: 'exp-bad-fx',
+              groupId: 'placeholder',
+              title: 'Bad FX',
+              amountMinor: 1000,
+              currency: 'EUR',
+              category: 'Food & Drink',
+              expenseDateMillis: 3000,
+              splitMode: SplitMode.equal,
+              payers: [ExpensePayer(userId: 'bob@example.com', paidMinor: 1000)],
+              splits: [
+                ExpenseSplit(userId: 'alice@example.com', owedMinor: 1000),
+              ],
+              updatedBy: 'bob@example.com',
+              hlcTimestamp: badFxHlc,
+              fxRateMicros: 0,
+            ).copyWith(groupId: group.id).toJson(),
+          ),
+        ],
+      );
+
+      final report = await coordinator.syncAll();
+      expect(report.downloadedOps, 2);
+
+      final stored = await localDb.getExpenses(groupId: group.id);
+      final remoteV1 = stored.firstWhere((e) => e.id == 'exp-remote-v1');
+      expect(remoteV1.fxBaseCurrency, isNull);
+      expect(remoteV1.itemizedPayload, isNull);
+
+      final remoteV2 = stored.firstWhere((e) => e.id == 'exp-remote-v2');
+      expect(remoteV2.fxBaseCurrency, 'EUR');
+      expect(remoteV2.fxQuoteCurrency, 'USD');
+      expect(remoteV2.fxRateMicros, 1085000);
+      expect(remoteV2.receiptLocalId, 'rcpt-gelato');
+
+      expect(stored.any((e) => e.id == 'exp-bad-fx'), isFalse);
+      expect(await localDb.hasAppliedOp('op-bad-fx'), isFalse);
+    });
+
+    test('handles omitted schemaVersion (v1), v2 itemized/FX ops, and skips unsupported schemaVersion without aborting batch', () async {
+      final group = await coordinator.createGroup(
+        name: 'Mixed Schema Group',
+        category: GroupCategory.trip,
+        currency: 'USD',
+        creatorId: alice.id,
+        memberIds: const ['bob@example.com'],
+      );
+      await coordinator.syncAll();
+
+      // Verify SyncOperation.fromJson defaults omitted schemaVersion to 1.
+      final legacyJsonOp = SyncOperation.fromJson({
+        'opId': 'op-omitted-ver',
+        'groupId': group.id,
+        'authorId': 'bob@example.com',
+        'hlcTimestamp': '0001733097600000-0001-bob@example.com',
+        'type': 'upsertExpense',
+        'payload': {
+          'id': 'exp-omitted-ver',
+          'groupId': group.id,
+          'title': 'Bus Ticket',
+          'amountMinor': 300,
+          'currency': 'USD',
+          'category': 'Travel',
+          'expenseDateMillis': 1000,
+          'splitMode': 'equal',
+          'payers': [
+            {'userId': 'bob@example.com', 'paidMinor': 300},
+          ],
+          'splits': [
+            {'userId': 'alice@example.com', 'owedMinor': 150},
+            {'userId': 'bob@example.com', 'owedMinor': 150},
+          ],
+          'updatedBy': 'bob@example.com',
+          'hlcTimestamp': '0001733097600000-0001-bob@example.com',
+          'isDeleted': false,
+        },
+      });
+      expect(legacyJsonOp.schemaVersion, 1);
+
+      const v2Hlc = '0001733097600000-0002-bob@example.com';
+      const futureHlc = '0001733097600000-0003-bob@example.com';
+      final v2Op = SyncOperation(
+        schemaVersion: 2,
+        opId: 'op-v2-full',
+        groupId: group.id,
+        authorId: 'bob@example.com',
+        hlcTimestamp: v2Hlc,
+        type: SyncOpType.upsertExpense,
+        payload: Expense(
+          id: 'exp-v2-full',
+          groupId: group.id,
+          title: 'Tokyo Ramen',
+          amountMinor: 2400,
+          currency: 'JPY',
+          category: 'Food & Drink',
+          expenseDateMillis: 2000,
+          splitMode: SplitMode.exact,
+          payers: const [
+            ExpensePayer(userId: 'bob@example.com', paidMinor: 2400),
+          ],
+          splits: const [
+            ExpenseSplit(userId: 'alice@example.com', owedMinor: 1200),
+            ExpenseSplit(userId: 'bob@example.com', owedMinor: 1200),
+          ],
+          updatedBy: 'bob@example.com',
+          hlcTimestamp: v2Hlc,
+          fxBaseCurrency: 'JPY',
+          fxQuoteCurrency: 'USD',
+          fxRateMicros: 6667,
+          fxRateDate: '2026-12-04',
+          itemizedPayload: const ItemizedReceiptPayload(
+            items: [
+              ItemizedReceiptLine(
+                id: 'i-1',
+                name: 'Ramen',
+                amountMinor: 2000,
+                assignedMemberIds: ['alice@example.com', 'bob@example.com'],
+              ),
+            ],
+            taxMinor: 200,
+            tipMinor: 200,
+          ),
+        ).toJson(),
+      );
+
+      final unsupportedOp = SyncOperation(
+        schemaVersion: 99,
+        opId: 'op-future-v99',
+        groupId: group.id,
+        authorId: 'bob@example.com',
+        hlcTimestamp: futureHlc,
+        type: SyncOpType.upsertExpense,
+        payload: {
+          'id': 'exp-future-v99',
+          'groupId': group.id,
+          'title': 'Future Expense',
+          'amountMinor': 500,
+          'currency': 'USD',
+          'category': 'General',
+          'expenseDateMillis': 3000,
+          'splitMode': 'equal',
+          'payers': [
+            {'userId': 'bob@example.com', 'paidMinor': 500},
+          ],
+          'splits': [
+            {'userId': 'alice@example.com', 'owedMinor': 500},
+          ],
+          'updatedBy': 'bob@example.com',
+          'hlcTimestamp': futureHlc,
+        },
+      );
+
+      fakeSync.addRemoteOpsFile(
+        containerId: group.driveFolderId!,
+        authorEmail: 'bob@example.com',
+        operations: [legacyJsonOp, v2Op, unsupportedOp],
+      );
+
+      final report = await coordinator.syncAll();
+      expect(report.downloadedOps, 2);
+
+      final stored = await localDb.getExpenses(groupId: group.id);
+      expect(stored.any((e) => e.id == 'exp-omitted-ver'), isTrue);
+      final v2Loaded = stored.firstWhere((e) => e.id == 'exp-v2-full');
+      expect(v2Loaded.itemizedPayload?.items.single.name, 'Ramen');
+      expect(v2Loaded.fxRateMicros, 6667);
+      expect(stored.any((e) => e.id == 'exp-future-v99'), isFalse);
+      expect(await localDb.hasAppliedOp('op-future-v99'), isFalse);
+    });
+  });
+
+  group('ReceiptService compression & offline receipt upload queue lifecycle', () {
+    test('ReceiptService steps down compression quality/dimension until <= 512000 bytes and persists to cache dir', () async {
+      final tempDir = Directory.systemTemp.createTempSync('fairledger_rcpt_svc_');
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      final sourceFile = File(p.join(tempDir.path, 'source_photo.jpg'));
+      await sourceFile.writeAsBytes(List<int>.filled(64, 0xAB), flush: true);
+
+      final cacheDir = Directory(p.join(tempDir.path, 'cache'));
+      final attempts = <({int minWidth, int minHeight, int quality, bool auto})>[];
+
+      final service = ReceiptService(
+        cacheDirectory: cacheDir,
+        compressor: (
+          sourcePath, {
+          required minWidth,
+          required minHeight,
+          required quality,
+          required autoCorrectionAngle,
+        }) async {
+          attempts.add((
+            minWidth: minWidth,
+            minHeight: minHeight,
+            quality: quality,
+            auto: autoCorrectionAngle,
+          ));
+          // High-quality steps exceed 500 KB (512000 bytes); step 3 fits.
+          if (quality >= 65) {
+            return Uint8List(600 * 1024);
+          }
+          return Uint8List(320 * 1024);
+        },
+      );
+
+      final stored = await service.prepareAndCacheReceipt(
+        sourceFile.path,
+        receiptLocalId: 'rcpt-step-1',
+      );
+
+      expect(attempts.length, 3);
+      expect(attempts[0].quality, 80);
+      expect(attempts[1].quality, 65);
+      expect(attempts[2].quality, 50);
+      expect(attempts.every((a) => a.auto), isTrue);
+
+      expect(stored.receiptLocalId, 'rcpt-step-1');
+      expect(stored.sizeBytes, 320 * 1024);
+      expect(stored.sizeBytes, lessThanOrEqualTo(512000));
+      expect(p.dirname(stored.localPath), cacheDir.path);
+      expect(p.basename(stored.localPath), 'rcpt-step-1.jpg');
+      expect(await File(stored.localPath).exists(), isTrue);
+      expect(
+        await service.getCachedReceiptPath('rcpt-step-1'),
+        stored.localPath,
+      );
+      expect((await service.readReceiptBytes('rcpt-step-1'))?.length, 320 * 1024);
+
+      // Throws StateError when every compression ladder step still exceeds 500 KB.
+      final alwaysOversized = ReceiptService(
+        cacheDirectory: cacheDir,
+        compressor: (
+          _, {
+          required minWidth,
+          required minHeight,
+          required quality,
+          required autoCorrectionAngle,
+        }) async =>
+            Uint8List(550 * 1024),
+      );
+      await expectLater(
+        alwaysOversized.prepareAndCacheReceipt(sourceFile.path),
+        throwsStateError,
+      );
+    });
+
+    test('offline attach queues pending upload -> syncAll uploads receipt + updates Expense + pushes v2 op -> peer downloads & caches', () async {
+      final tempDir = Directory.systemTemp.createTempSync('fairledger_rcpt_sync_');
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      final sourceFile = File(p.join(tempDir.path, 'dinner_raw.jpg'));
+      await sourceFile.writeAsBytes([1, 2, 3, 4], flush: true);
+
+      final compressedJpeg = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+      final aliceReceiptService = ReceiptService(
+        cacheDirectory: Directory(p.join(tempDir.path, 'alice_cache')),
+        compressor: (
+          _, {
+          required minWidth,
+          required minHeight,
+          required quality,
+          required autoCorrectionAngle,
+        }) async =>
+            compressedJpeg,
+      );
+      final aliceCoordinator = LedgerCoordinator(
+        localDb: localDb,
+        syncRepo: fakeSync,
+        receiptService: aliceReceiptService,
+      );
+
+      final group = await aliceCoordinator.createGroup(
+        name: 'Receipt Sync Trip',
+        category: GroupCategory.trip,
+        currency: 'USD',
+        creatorId: alice.id,
+        memberIds: const ['bob@example.com'],
+      );
+      await aliceCoordinator.syncAll();
+
+      // Simulate going offline while attaching a receipt and recording expense.
+      fakeSync.setUser(null);
+      final storedReceipt =
+          await aliceCoordinator.attachReceiptToCache(sourceFile.path);
+      final recorded = await aliceCoordinator.recordExpense(
+        groupId: group.id,
+        title: 'Bistro Receipt',
+        amountMinor: 4000,
+        currency: 'USD',
+        category: 'Food & Drink',
+        splitMode: SplitMode.equal,
+        payers: const [ExpensePayer(userId: 'alice@example.com', paidMinor: 4000)],
+        splits: const [
+          ExpenseSplit(userId: 'alice@example.com', owedMinor: 2000),
+          ExpenseSplit(userId: 'bob@example.com', owedMinor: 2000),
+        ],
+        authorId: alice.id,
+        receiptLocalId: storedReceipt.receiptLocalId,
+        receiptLocalPath: storedReceipt.localPath,
+      );
+
+      expect(recorded.receiptLocalId, storedReceipt.receiptLocalId);
+      expect(recorded.receiptDriveFileId, isNull);
+
+      final pendingQueue = await localDb.getPendingReceiptUploads();
+      expect(pendingQueue.length, 1);
+      expect(pendingQueue.single.receiptId, storedReceipt.receiptLocalId);
+      expect(pendingQueue.single.expenseId, recorded.id);
+      expect(pendingQueue.single.status, 'pending');
+      expect(pendingQueue.single.retryCount, 0);
+
+      // Come back online and sync: uploads main expense op + uploads receipt + pushes updated v2 op.
+      fakeSync.setUser(alice);
+      final aliceReport = await aliceCoordinator.syncAll();
+      expect(aliceReport.uploadedOps, 2);
+      expect(fakeSync.uploadedReceipts.length, 1);
+      expect(
+        fakeSync.uploadedReceipts.single.receiptId,
+        storedReceipt.receiptLocalId,
+      );
+      expect(
+        fakeSync.receiptBytesByFileId['receipt-file-${storedReceipt.receiptLocalId}'],
+        compressedJpeg,
+      );
+
+      expect(await localDb.getPendingReceiptUploads(), isEmpty);
+      final uploadedRecord =
+          await localDb.getReceiptUploadRecord(storedReceipt.receiptLocalId);
+      expect(uploadedRecord?.status, 'uploaded');
+      expect(
+        uploadedRecord?.driveFileId,
+        'receipt-file-${storedReceipt.receiptLocalId}',
+      );
+
+      final aliceUpdatedExpense =
+          (await localDb.getExpenses(groupId: group.id)).single;
+      expect(
+        aliceUpdatedExpense.receiptDriveFileId,
+        'receipt-file-${storedReceipt.receiptLocalId}',
+      );
+      expect(await localDb.getPendingOutbox(), isEmpty);
+
+      final lastPushedOp = fakeSync.pushedBatches.last.single;
+      expect(lastPushedOp.schemaVersion, 2);
+      expect(lastPushedOp.type, SyncOpType.upsertExpense);
+      expect(
+        lastPushedOp.payload['receiptDriveFileId'],
+        'receipt-file-${storedReceipt.receiptLocalId}',
+      );
+
+      // Peer Bob syncs from shared Drive folder and downloads receipt on demand.
+      final bobOpened = await _openInMemoryDb();
+      addTearDown(() async => bobOpened.rawDb.close());
+      const bob = AppUser(
+        id: 'bob@example.com',
+        email: 'bob@example.com',
+        displayName: 'Bob',
+      );
+      final bobReceiptService = ReceiptService(
+        cacheDirectory: Directory(p.join(tempDir.path, 'bob_cache')),
+      );
+      final bobCoordinator = LedgerCoordinator(
+        localDb: bobOpened.localDb,
+        syncRepo: fakeSync,
+        receiptService: bobReceiptService,
+      );
+
+      fakeSync.setUser(bob);
+      fakeSync.sharedContainerIds.add(group.driveFolderId!);
+      final bobReport = await bobCoordinator.syncAll();
+      expect(bobReport.downloadedOps, greaterThanOrEqualTo(2));
+
+      final bobExpense =
+          (await bobOpened.localDb.getExpenses(groupId: group.id)).single;
+      expect(
+        bobExpense.receiptDriveFileId,
+        'receipt-file-${storedReceipt.receiptLocalId}',
+      );
+      expect(
+        await bobReceiptService.getCachedReceiptPath(storedReceipt.receiptLocalId),
+        isNull,
+      );
+
+      final downloadedPath =
+          await bobCoordinator.ensureReceiptDownloaded(bobExpense);
+      expect(downloadedPath, isNotNull);
+      expect(await File(downloadedPath!).readAsBytes(), compressedJpeg);
+      expect(fakeSync.downloadedReceiptFileIds.length, 1);
+
+      // Second view hits local cache without another Drive download.
+      final cachedAgainPath =
+          await bobCoordinator.ensureReceiptDownloaded(bobExpense);
+      expect(cachedAgainPath, downloadedPath);
+      expect(fakeSync.downloadedReceiptFileIds.length, 1);
+    });
+
+    test('failed receipt upload increments retryCount and marks failed without failing main op sync', () async {
+      final tempDir = Directory.systemTemp.createTempSync('fairledger_rcpt_fail_');
+      addTearDown(() {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      final sourceFile = File(p.join(tempDir.path, 'ticket.jpg'));
+      await sourceFile.writeAsBytes([10, 20, 30], flush: true);
+
+      final receiptService = ReceiptService(
+        cacheDirectory: Directory(p.join(tempDir.path, 'cache')),
+        compressor: (
+          _, {
+          required minWidth,
+          required minHeight,
+          required quality,
+          required autoCorrectionAngle,
+        }) async =>
+            Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xD9]),
+      );
+      final failTestCoordinator = LedgerCoordinator(
+        localDb: localDb,
+        syncRepo: fakeSync,
+        receiptService: receiptService,
+      );
+
+      final group = await failTestCoordinator.createGroup(
+        name: 'Retry Group',
+        category: GroupCategory.trip,
+        currency: 'USD',
+        creatorId: alice.id,
+        memberIds: const ['bob@example.com'],
+      );
+      await failTestCoordinator.syncAll();
+
+      final stored =
+          await failTestCoordinator.attachReceiptToCache(sourceFile.path);
+      final expWithReceipt = await failTestCoordinator.recordExpense(
+        groupId: group.id,
+        title: 'Train With Receipt',
+        amountMinor: 1200,
+        currency: 'USD',
+        category: 'Travel',
+        splitMode: SplitMode.equal,
+        payers: const [ExpensePayer(userId: 'alice@example.com', paidMinor: 1200)],
+        splits: const [
+          ExpenseSplit(userId: 'alice@example.com', owedMinor: 600),
+          ExpenseSplit(userId: 'bob@example.com', owedMinor: 600),
+        ],
+        authorId: alice.id,
+        receiptLocalId: stored.receiptLocalId,
+        receiptLocalPath: stored.localPath,
+      );
+      await failTestCoordinator.recordExpense(
+        groupId: group.id,
+        title: 'Coffee Without Receipt',
+        amountMinor: 400,
+        currency: 'USD',
+        category: 'Food & Drink',
+        splitMode: SplitMode.equal,
+        payers: const [ExpensePayer(userId: 'alice@example.com', paidMinor: 400)],
+        splits: const [
+          ExpenseSplit(userId: 'alice@example.com', owedMinor: 200),
+          ExpenseSplit(userId: 'bob@example.com', owedMinor: 200),
+        ],
+        authorId: alice.id,
+      );
+
+      fakeSync.failReceiptUpload = true;
+      final report = await failTestCoordinator.syncAll();
+
+      // Main ops still uploaded and cleared from sync_outbox despite receipt upload error.
+      expect(report.uploadedOps, 2);
+      expect(await localDb.getPendingOutbox(), isEmpty);
+
+      final queueRecord =
+          await localDb.getReceiptUploadRecord(stored.receiptLocalId);
+      expect(queueRecord, isNotNull);
+      expect(queueRecord!.status, 'failed');
+      expect(queueRecord.retryCount, 1);
+      expect(queueRecord.driveFileId, isNull);
+
+      final savedExp = (await localDb.getExpenses(groupId: group.id))
+          .firstWhere((e) => e.id == expWithReceipt.id);
+      expect(savedExp.receiptDriveFileId, isNull);
+    });
   });
 }

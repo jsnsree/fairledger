@@ -1343,7 +1343,11 @@ class GoogleDriveSyncRepository implements SyncRepository {
         drive.File()
           ..name = 'receipt_$receiptId.jpg'
           ..parents = [remoteContainerId]
-          ..mimeType = 'image/jpeg',
+          ..mimeType = 'image/jpeg'
+          ..appProperties = {
+            'flType': 'receipt',
+            'flReceiptId': receiptId,
+          },
         uploadMedia: drive.Media(
           Stream<List<int>>.value(jpegBytes),
           jpegBytes.length,
@@ -1352,5 +1356,24 @@ class GoogleDriveSyncRepository implements SyncRepository {
       ),
     );
     return created.id!;
+  }
+
+  @override
+  Future<Uint8List> downloadReceipt({
+    required String remoteFileId,
+  }) async {
+    final api = await _driveApi();
+    final media = await _withRetry(
+      () => api.files.get(
+        remoteFileId,
+        downloadOptions: drive.DownloadOptions.fullMedia,
+      ),
+    ) as drive.Media;
+
+    final chunks = <int>[];
+    await for (final chunk in media.stream) {
+      chunks.addAll(chunk);
+    }
+    return Uint8List.fromList(chunks);
   }
 }

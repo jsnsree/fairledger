@@ -1,13 +1,37 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/fx_rate_service.dart';
 import '../data/google_drive_sync_repository.dart';
 import '../data/ledger_coordinator.dart';
 import '../data/local_database.dart';
+import '../data/receipt_ocr_service.dart';
+import '../data/receipt_service.dart';
 import '../data/sync_repository.dart';
 import '../domain/debt_simplifier.dart';
 import '../domain/models.dart';
+import '../domain/money.dart';
 
 final localDbProvider = Provider<LocalDatabase>((ref) => LocalDatabase());
+
+final fxRateServiceProvider = Provider<FxRateService>(
+  (ref) {
+    final service = FxRateService(localDb: ref.watch(localDbProvider));
+    ref.onDispose(service.dispose);
+    return service;
+  },
+);
+
+final receiptServiceProvider = Provider<ReceiptService>(
+  (ref) => ReceiptService(),
+);
+
+final receiptOcrServiceProvider = Provider<ReceiptOcrService>(
+  (ref) {
+    final service = ReceiptOcrService();
+    ref.onDispose(service.dispose);
+    return service;
+  },
+);
 
 final syncRepoProvider = Provider<SyncRepository>(
   (ref) => GoogleDriveSyncRepository(),
@@ -17,6 +41,7 @@ final coordinatorProvider = Provider<LedgerCoordinator>(
   (ref) => LedgerCoordinator(
     localDb: ref.watch(localDbProvider),
     syncRepo: ref.watch(syncRepoProvider),
+    receiptService: ref.watch(receiptServiceProvider),
   ),
 );
 
@@ -116,14 +141,52 @@ class LedgerState {
 }
 
 class LedgerNotifier extends StateNotifier<LedgerState> {
-  LedgerNotifier(this._coordinator, this._db, this._sync)
-      : super(const LedgerState()) {
+  LedgerNotifier(
+    this._coordinator,
+    this._db,
+    this._sync, {
+    ReceiptOcrService? receiptOcrService,
+    FxRateService? fxRateService,
+  })  : _receiptOcrService = receiptOcrService,
+        _fxRateService = fxRateService,
+        super(const LedgerState()) {
     refresh();
   }
 
   final LedgerCoordinator _coordinator;
   final LocalDatabase _db;
   final SyncRepository _sync;
+  ReceiptOcrService? _receiptOcrService;
+  bool _ownsReceiptOcrService = false;
+  FxRateService? _fxRateService;
+  bool _ownsFxRateService = false;
+
+  ReceiptService get receiptService => _coordinator.receiptService;
+
+  FxRateService get fxRateService {
+    final existing = _fxRateService;
+    if (existing != null) return existing;
+    _ownsFxRateService = true;
+    return _fxRateService = FxRateService(localDb: _db);
+  }
+
+  ReceiptOcrService get _ocrService {
+    final existing = _receiptOcrService;
+    if (existing != null) return existing;
+    _ownsReceiptOcrService = true;
+    return _receiptOcrService = ReceiptOcrService();
+  }
+
+  @override
+  void dispose() {
+    if (_ownsReceiptOcrService) {
+      _receiptOcrService?.dispose();
+    }
+    if (_ownsFxRateService) {
+      _fxRateService?.dispose();
+    }
+    super.dispose();
+  }
 
   Future<void> refresh() async {
     try {
@@ -261,6 +324,15 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
     required List<ExpenseSplit> splits,
     int? expenseDateMillis,
     String? notes,
+    String? fxBaseCurrency,
+    String? fxQuoteCurrency,
+    int? fxRateMicros,
+    String? fxRateDate,
+    String? receiptLocalId,
+    String? receiptLocalPath,
+    String? receiptDriveFileId,
+    ItemizedReceiptPayload? itemizedPayload,
+    String? recurringRuleId,
   }) async {
     await _coordinator.recordExpense(
       groupId: groupId,
@@ -275,17 +347,59 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
       expenseDateMillis: expenseDateMillis,
       notes: notes,
       authorDisplayName: state.currentUser?.displayName,
+      fxBaseCurrency: fxBaseCurrency,
+      fxQuoteCurrency: fxQuoteCurrency,
+      fxRateMicros: fxRateMicros,
+      fxRateDate: fxRateDate,
+      receiptLocalId: receiptLocalId,
+      receiptLocalPath: receiptLocalPath,
+      receiptDriveFileId: receiptDriveFileId,
+      itemizedPayload: itemizedPayload,
+      recurringRuleId: recurringRuleId,
     );
     await refresh();
   }
 
-  Future<void> updateExpense(Expense updatedExpense) async {
+  Future<void> updateExpense(
+    Expense updatedExpense, {
+    String? receiptLocalPath,
+  }) async {
     await _coordinator.updateExpense(
       updatedExpense: updatedExpense,
       authorId: state.activeUserId,
       authorDisplayName: state.currentUser?.displayName,
+      receiptLocalPath: receiptLocalPath,
     );
     await refresh();
+  }
+
+  Future<StoredReceipt> attachAndCompressReceipt(
+    String sourcePath, {
+    String? receiptLocalId,
+  }) {
+    return _coordinator.attachReceiptToCache(
+      sourcePath,
+      receiptLocalId: receiptLocalId,
+    );
+  }
+
+  Future<OcrReceiptDraft> scanReceiptOnDevice(
+    String imagePath, {
+    String? currencyCode,
+  }) {
+    final minorDigits = currencyCode == null
+        ? 2
+        : CurrencySpec.of(currencyCode).minorDigits;
+    return _ocrService.scanReceipt(imagePath, minorDigits: minorDigits);
+  }
+
+  Future<String?> downloadReceiptImage(Expense expense) async {
+    try {
+      return await _coordinator.ensureReceiptDownloaded(expense);
+    } catch (e) {
+      state = state.copyWith(errorMessage: e.toString());
+      return null;
+    }
   }
 
   Future<void> deleteExpense(Expense expense) async {
@@ -379,5 +493,7 @@ final ledgerProvider = StateNotifierProvider<LedgerNotifier, LedgerState>(
     ref.watch(coordinatorProvider),
     ref.watch(localDbProvider),
     ref.watch(syncRepoProvider),
+    receiptOcrService: ref.watch(receiptOcrServiceProvider),
+    fxRateService: ref.watch(fxRateServiceProvider),
   ),
 );

@@ -52,6 +52,46 @@ class SyncCursorRecord {
       );
 }
 
+class FxRateRecord {
+  const FxRateRecord({
+    required this.baseCurrency,
+    required this.quoteCurrency,
+    required this.rateDate,
+    required this.rateMicros,
+    required this.source,
+    required this.fetchedAtMillis,
+  });
+
+  final String baseCurrency;
+  final String quoteCurrency;
+  final String rateDate;
+  final int rateMicros;
+  final String source;
+  final int fetchedAtMillis;
+}
+
+class ReceiptUploadRecord {
+  const ReceiptUploadRecord({
+    required this.receiptId,
+    required this.expenseId,
+    required this.groupId,
+    required this.localPath,
+    this.status = 'pending',
+    this.retryCount = 0,
+    this.driveFileId,
+    required this.createdAtMillis,
+  });
+
+  final String receiptId;
+  final String expenseId;
+  final String groupId;
+  final String localPath;
+  final String status;
+  final int retryCount;
+  final String? driveFileId;
+  final int createdAtMillis;
+}
+
 class LocalMeRecordCounts {
   const LocalMeRecordCounts({
     this.groupCount = 0,
@@ -80,7 +120,7 @@ class LocalDatabase {
       : _db = database,
         _uuid = uuid ?? const Uuid();
 
-  static const int schemaVersion = 2;
+  static const int schemaVersion = 3;
   static const String localFallbackUserId = 'local_me';
 
   Database? _db;
@@ -95,10 +135,14 @@ class LocalDatabase {
       onCreate: (database, version) async {
         await _createV1Schema(database);
         await _upgradeToV2(database);
+        await _upgradeToV3(database);
       },
       onUpgrade: (database, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await _upgradeToV2(database);
+        }
+        if (oldVersion < 3) {
+          await _upgradeToV3(database);
         }
       },
     );
@@ -230,6 +274,89 @@ class LocalDatabase {
       CREATE INDEX IF NOT EXISTS idx_applied_ops_group
         ON applied_ops(group_id)
     ''');
+  }
+
+  Future<void> _upgradeToV3(DatabaseExecutor database) async {
+    await _addColumnIfMissing(database, 'expenses', 'fx_base_currency', 'TEXT');
+    await _addColumnIfMissing(
+      database,
+      'expenses',
+      'fx_quote_currency',
+      'TEXT',
+    );
+    await _addColumnIfMissing(
+      database,
+      'expenses',
+      'fx_rate_micros',
+      'INTEGER',
+    );
+    await _addColumnIfMissing(database, 'expenses', 'fx_rate_date', 'TEXT');
+    await _addColumnIfMissing(database, 'expenses', 'receipt_local_id', 'TEXT');
+    await _addColumnIfMissing(database, 'expenses', 'itemized_json', 'TEXT');
+    await _addColumnIfMissing(
+      database,
+      'expenses',
+      'recurring_rule_id',
+      'TEXT',
+    );
+
+    await database.execute('''
+      CREATE TABLE IF NOT EXISTS fx_rates (
+        base_currency TEXT NOT NULL,
+        quote_currency TEXT NOT NULL,
+        rate_date TEXT NOT NULL,
+        rate_micros INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        fetched_at_millis INTEGER NOT NULL,
+        PRIMARY KEY (base_currency, quote_currency, rate_date)
+      )
+    ''');
+
+    await database.execute('''
+      CREATE TABLE IF NOT EXISTS receipt_upload_queue (
+        receipt_id TEXT PRIMARY KEY,
+        expense_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        local_path TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        drive_file_id TEXT,
+        created_at_millis INTEGER NOT NULL
+      )
+    ''');
+
+    await database.execute('''
+      CREATE TABLE IF NOT EXISTS recurring_rules (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        frequency TEXT NOT NULL,
+        anchor_day INTEGER NOT NULL,
+        next_due_millis INTEGER NOT NULL,
+        end_millis INTEGER,
+        occurrence_index INTEGER NOT NULL DEFAULT 0,
+        template_json TEXT NOT NULL,
+        is_paused INTEGER NOT NULL DEFAULT 0,
+        is_deleted INTEGER NOT NULL DEFAULT 0,
+        hlc_timestamp TEXT NOT NULL
+      )
+    ''');
+
+    await database.execute('''
+      CREATE INDEX IF NOT EXISTS idx_recurring_next_due
+        ON recurring_rules(is_deleted, is_paused, next_due_millis ASC)
+    ''');
+  }
+
+  Future<bool> _tableExists(
+    DatabaseExecutor database,
+    String tableName,
+  ) async {
+    final rows = await database.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+      [tableName],
+    );
+    return rows.isNotEmpty;
   }
 
   Future<void> _addColumnIfMissing(
@@ -409,11 +536,33 @@ class LocalDatabase {
         'notes': expense.notes,
         'receipt_drive_file_id': expense.receiptDriveFileId,
         'is_deleted': expense.isDeleted ? 1 : 0,
+        'fx_base_currency': expense.fxBaseCurrency,
+        'fx_quote_currency': expense.fxQuoteCurrency,
+        'fx_rate_micros': expense.fxRateMicros,
+        'fx_rate_date': expense.fxRateDate,
+        'receipt_local_id': expense.receiptLocalId,
+        'itemized_json': expense.itemizedPayload == null
+            ? null
+            : jsonEncode(expense.itemizedPayload!.toJson()),
+        'recurring_rule_id': expense.recurringRuleId,
       };
 
   Expense _rowToExpense(Map<String, Object?> r) {
     final payersList = jsonDecode(r['payers_json'] as String) as List<dynamic>;
     final splitsList = jsonDecode(r['splits_json'] as String) as List<dynamic>;
+    final rawItemized = r['itemized_json'] as String?;
+    ItemizedReceiptPayload? itemizedPayload;
+    if (rawItemized != null && rawItemized.isNotEmpty) {
+      final decoded = jsonDecode(rawItemized);
+      if (decoded is Map<String, dynamic>) {
+        itemizedPayload = ItemizedReceiptPayload.fromJson(decoded);
+      } else if (decoded is Map) {
+        itemizedPayload = ItemizedReceiptPayload.fromJson(
+          Map<String, dynamic>.from(decoded),
+        );
+      }
+    }
+
     return Expense(
       id: r['id'] as String,
       groupId: r['group_id'] as String,
@@ -434,6 +583,13 @@ class LocalDatabase {
       notes: r['notes'] as String?,
       receiptDriveFileId: r['receipt_drive_file_id'] as String?,
       isDeleted: (r['is_deleted'] as int) == 1,
+      fxBaseCurrency: r['fx_base_currency'] as String?,
+      fxQuoteCurrency: r['fx_quote_currency'] as String?,
+      fxRateMicros: r['fx_rate_micros'] as int?,
+      fxRateDate: r['fx_rate_date'] as String?,
+      receiptLocalId: r['receipt_local_id'] as String?,
+      itemizedPayload: itemizedPayload,
+      recurringRuleId: r['recurring_rule_id'] as String?,
     );
   }
 
@@ -751,17 +907,213 @@ class LocalDatabase {
     );
   }
 
+  // --- FX Rates DAO (SQLite v3, ADR-005) ---
+
+  Map<String, Object?> _fxRateToRow(FxRateRecord rate) => {
+        'base_currency': rate.baseCurrency.trim().toUpperCase(),
+        'quote_currency': rate.quoteCurrency.trim().toUpperCase(),
+        'rate_date': rate.rateDate.trim(),
+        'rate_micros': rate.rateMicros,
+        'source': rate.source,
+        'fetched_at_millis': rate.fetchedAtMillis,
+      };
+
+  FxRateRecord _rowToFxRate(Map<String, Object?> r) => FxRateRecord(
+        baseCurrency: r['base_currency'] as String,
+        quoteCurrency: r['quote_currency'] as String,
+        rateDate: r['rate_date'] as String,
+        rateMicros: r['rate_micros'] as int,
+        source: r['source'] as String,
+        fetchedAtMillis: r['fetched_at_millis'] as int,
+      );
+
+  Future<void> upsertFxRate(
+    FxRateRecord rate, {
+    bool overwriteExisting = true,
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    await exec.insert(
+      'fx_rates',
+      _fxRateToRow(rate),
+      conflictAlgorithm: overwriteExisting
+          ? ConflictAlgorithm.replace
+          : ConflictAlgorithm.ignore,
+    );
+  }
+
+  Future<void> upsertFxRates(
+    List<FxRateRecord> rates, {
+    bool overwriteExisting = true,
+    DatabaseExecutor? executor,
+  }) async {
+    if (rates.isEmpty) return;
+    final exec = await _executor(executor);
+    final batch = exec.batch();
+    final algorithm = overwriteExisting
+        ? ConflictAlgorithm.replace
+        : ConflictAlgorithm.ignore;
+    for (final rate in rates) {
+      batch.insert(
+        'fx_rates',
+        _fxRateToRow(rate),
+        conflictAlgorithm: algorithm,
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  Future<FxRateRecord?> getFxRate(
+    String baseCurrency,
+    String quoteCurrency,
+    String rateDate, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'fx_rates',
+      where: 'base_currency = ? AND quote_currency = ? AND rate_date = ?',
+      whereArgs: [
+        baseCurrency.trim().toUpperCase(),
+        quoteCurrency.trim().toUpperCase(),
+        rateDate.trim(),
+      ],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : _rowToFxRate(rows.first);
+  }
+
+  Future<FxRateRecord?> getLatestFxRate(
+    String baseCurrency,
+    String quoteCurrency, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'fx_rates',
+      where: 'base_currency = ? AND quote_currency = ?',
+      whereArgs: [
+        baseCurrency.trim().toUpperCase(),
+        quoteCurrency.trim().toUpperCase(),
+      ],
+      orderBy: 'rate_date DESC, fetched_at_millis DESC',
+      limit: 1,
+    );
+    return rows.isEmpty ? null : _rowToFxRate(rows.first);
+  }
+
+  // --- Receipt Upload Queue DAO (SQLite v3, ADR-006) ---
+
+  Map<String, Object?> _receiptUploadToRow(ReceiptUploadRecord record) => {
+        'receipt_id': record.receiptId,
+        'expense_id': record.expenseId,
+        'group_id': record.groupId,
+        'local_path': record.localPath,
+        'status': record.status,
+        'retry_count': record.retryCount,
+        'drive_file_id': record.driveFileId,
+        'created_at_millis': record.createdAtMillis,
+      };
+
+  ReceiptUploadRecord _rowToReceiptUpload(Map<String, Object?> r) =>
+      ReceiptUploadRecord(
+        receiptId: r['receipt_id'] as String,
+        expenseId: r['expense_id'] as String,
+        groupId: r['group_id'] as String,
+        localPath: r['local_path'] as String,
+        status: r['status'] as String,
+        retryCount: (r['retry_count'] as int?) ?? 0,
+        driveFileId: r['drive_file_id'] as String?,
+        createdAtMillis: r['created_at_millis'] as int,
+      );
+
+  Future<void> enqueueReceiptUpload(
+    ReceiptUploadRecord record, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    await exec.insert(
+      'receipt_upload_queue',
+      _receiptUploadToRow(record),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<ReceiptUploadRecord>> getPendingReceiptUploads({
+    String? groupId,
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'receipt_upload_queue',
+      where: groupId != null ? "status = 'pending' AND group_id = ?" : "status = 'pending'",
+      whereArgs: groupId != null ? [groupId] : null,
+      orderBy: 'created_at_millis ASC',
+    );
+    return rows.map(_rowToReceiptUpload).toList();
+  }
+
+  Future<void> markReceiptUploaded({
+    required String receiptId,
+    required String driveFileId,
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    await exec.update(
+      'receipt_upload_queue',
+      {
+        'status': 'uploaded',
+        'drive_file_id': driveFileId,
+      },
+      where: 'receipt_id = ?',
+      whereArgs: [receiptId],
+    );
+  }
+
+  Future<void> markReceiptUploadFailed({
+    required String receiptId,
+    required int retryCount,
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    await exec.update(
+      'receipt_upload_queue',
+      {
+        'status': 'failed',
+        'retry_count': retryCount,
+      },
+      where: 'receipt_id = ?',
+      whereArgs: [receiptId],
+    );
+  }
+
+  Future<ReceiptUploadRecord?> getReceiptUploadRecord(
+    String receiptId, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'receipt_upload_queue',
+      where: 'receipt_id = ?',
+      whereArgs: [receiptId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : _rowToReceiptUpload(rows.first);
+  }
+
   /// Returns the maximum valid [HlcTimestamp] across persisted tables.
   Future<HlcTimestamp?> getMaxHlcTimestamp({DatabaseExecutor? executor}) async {
     final exec = await _executor(executor);
     final candidates = <String>[];
 
-    const queries = [
+    final queries = <String>[
       'SELECT DISTINCT hlc_timestamp AS max_hlc FROM groups',
       'SELECT DISTINCT hlc_timestamp AS max_hlc FROM expenses',
       'SELECT DISTINCT hlc_timestamp AS max_hlc FROM settlements',
       'SELECT DISTINCT hlc_timestamp AS max_hlc FROM sync_outbox',
       'SELECT DISTINCT last_hlc AS max_hlc FROM sync_cursors WHERE last_hlc IS NOT NULL',
+      if (await _tableExists(exec, 'recurring_rules'))
+        'SELECT DISTINCT hlc_timestamp AS max_hlc FROM recurring_rules',
     ];
 
     for (final sql in queries) {
@@ -801,9 +1153,14 @@ class LocalDatabase {
 
     final expenses = await getExpenses(executor: exec);
     final expenseCount = expenses.where((e) {
+      final inItemized = e.itemizedPayload != null &&
+          e.itemizedPayload!.items.any(
+            (item) => item.assignedMemberIds.contains(localFallbackUserId),
+          );
       return e.updatedBy == localFallbackUserId ||
           e.payers.any((p) => p.userId == localFallbackUserId) ||
-          e.splits.any((s) => s.userId == localFallbackUserId);
+          e.splits.any((s) => s.userId == localFallbackUserId) ||
+          inItemized;
     }).length;
 
     final settlements = await getSettlements(executor: exec);
@@ -994,6 +1351,22 @@ class LocalDatabase {
               where: 'group_id = ?',
               whereArgs: [group.id],
             );
+            if (await _tableExists(txn, 'receipt_upload_queue')) {
+              await txn.update(
+                'receipt_upload_queue',
+                {'group_id': canonicalId},
+                where: 'group_id = ?',
+                whereArgs: [group.id],
+              );
+            }
+            if (await _tableExists(txn, 'recurring_rules')) {
+              await txn.update(
+                'recurring_rules',
+                {'group_id': canonicalId},
+                where: 'group_id = ?',
+                whereArgs: [group.id],
+              );
+            }
           } else {
             await txn.insert(
               'groups',
@@ -1017,9 +1390,14 @@ class LocalDatabase {
       final allExpenses = await getExpenses(executor: txn);
 
       for (final exp in allExpenses) {
+        final refsLocalInItemized = exp.itemizedPayload != null &&
+            exp.itemizedPayload!.items.any(
+              (item) => item.assignedMemberIds.contains(localFallbackUserId),
+            );
         final refsLocal = exp.updatedBy == localFallbackUserId ||
             exp.payers.any((p) => p.userId == localFallbackUserId) ||
-            exp.splits.any((s) => s.userId == localFallbackUserId);
+            exp.splits.any((s) => s.userId == localFallbackUserId) ||
+            refsLocalInItemized;
         final wasRekeyed = rekeyedExpenseIds.contains(exp.id);
         if (!refsLocal && !wasRekeyed) continue;
 
@@ -1055,6 +1433,26 @@ class LocalDatabase {
             )
             .toList();
 
+        var updatedItemized = exp.itemizedPayload;
+        if (updatedItemized != null && refsLocalInItemized) {
+          final updatedItems = updatedItemized.items.map((item) {
+            if (!item.assignedMemberIds.contains(localFallbackUserId)) {
+              return item;
+            }
+            final rewrittenIds = <String>[];
+            final seen = <String>{};
+            for (final memberId in item.assignedMemberIds) {
+              final mapped =
+                  memberId == localFallbackUserId ? targetUserId : memberId;
+              if (seen.add(mapped)) {
+                rewrittenIds.add(mapped);
+              }
+            }
+            return item.copyWith(assignedMemberIds: rewrittenIds);
+          }).toList();
+          updatedItemized = updatedItemized.copyWith(items: updatedItems);
+        }
+
         final updatedExpense = exp.copyWith(
           payers: newPayers,
           splits: newSplits,
@@ -1062,6 +1460,7 @@ class LocalDatabase {
               ? targetUserId
               : exp.updatedBy,
           hlcTimestamp: bumpHlc(),
+          itemizedPayload: updatedItemized,
         );
 
         await txn.insert(
@@ -1131,6 +1530,65 @@ class LocalDatabase {
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
           migratedSettlements[updatedSettlement.id] = updatedSettlement;
+        }
+      }
+
+      // Step 4b: Migrate recurring_rules referencing 'local_me' or re-keyed groups.
+      if (await _tableExists(txn, 'recurring_rules')) {
+        final ruleRows = await txn.query('recurring_rules');
+        for (final row in ruleRows) {
+          final ruleId = row['id'] as String;
+          final ownerUserId = row['owner_user_id'] as String;
+          final templateRaw = row['template_json'] as String;
+          final rawGroupId = row['group_id'] as String;
+          final mappedGroupId = rekeyedGroupIds[rawGroupId] ?? rawGroupId;
+
+          Object? decodedTemplate;
+          var templateHasLocal = false;
+          try {
+            decodedTemplate = jsonDecode(templateRaw);
+            templateHasLocal =
+                _jsonContainsToken(decodedTemplate, localFallbackUserId);
+          } on FormatException {
+            decodedTemplate = null;
+          }
+
+          final needsRuleUpdate = ownerUserId == localFallbackUserId ||
+              mappedGroupId != rawGroupId ||
+              templateHasLocal;
+          if (!needsRuleUpdate) continue;
+
+          String nextTemplateJson = templateRaw;
+          if (decodedTemplate != null) {
+            final rewritten = _rewriteJsonToken(
+              decodedTemplate,
+              localFallbackUserId,
+              targetUserId,
+            );
+            if (rewritten is Map) {
+              final map = Map<String, dynamic>.from(rewritten);
+              if (map.containsKey('groupId')) {
+                map['groupId'] = mappedGroupId;
+              }
+              nextTemplateJson = jsonEncode(map);
+            } else {
+              nextTemplateJson = jsonEncode(rewritten);
+            }
+          }
+
+          await txn.update(
+            'recurring_rules',
+            {
+              'group_id': mappedGroupId,
+              'owner_user_id': ownerUserId == localFallbackUserId
+                  ? targetUserId
+                  : ownerUserId,
+              'template_json': nextTemplateJson,
+              'hlc_timestamp': bumpHlc(),
+            },
+            where: 'id = ?',
+            whereArgs: [ruleId],
+          );
         }
       }
 
@@ -1219,8 +1677,17 @@ class LocalDatabase {
 
         final rewrittenHlc =
             (rewrittenPayload['hlcTimestamp'] as String?) ?? bumpHlc();
+        final nextSchemaVersion = ((op.type == SyncOpType.upsertExpense ||
+                    op.type == SyncOpType.deleteExpense) &&
+                payloadId != null &&
+                migratedExpenses.containsKey(payloadId))
+            ? (op.schemaVersion == 2 ||
+                    migratedExpenses[payloadId]!.hasPhase2Fields
+                ? 2
+                : 1)
+            : op.schemaVersion;
         final rewrittenOp = SyncOperation(
-          schemaVersion: op.schemaVersion,
+          schemaVersion: nextSchemaVersion,
           opId: op.opId,
           groupId: mappedGroupId,
           authorId: mappedAuthorId,
@@ -1273,6 +1740,7 @@ class LocalDatabase {
         if (!outboxCoveredKeys.contains('expense:${e.id}')) {
           await enqueueOutbox(
             SyncOperation(
+              schemaVersion: SyncOperation.schemaVersionForExpense(e),
               opId: _uuid.v4(),
               groupId: e.groupId,
               authorId: targetUserId,

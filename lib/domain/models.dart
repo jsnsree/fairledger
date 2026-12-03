@@ -180,6 +180,112 @@ class ExpenseSplit {
       );
 }
 
+class ItemizedReceiptLine {
+  const ItemizedReceiptLine({
+    required this.id,
+    required this.name,
+    required this.amountMinor,
+    this.assignedMemberIds = const [],
+  });
+
+  final String id;
+  final String name;
+  final int amountMinor;
+  final List<String> assignedMemberIds;
+
+  ItemizedReceiptLine copyWith({
+    String? id,
+    String? name,
+    int? amountMinor,
+    List<String>? assignedMemberIds,
+  }) {
+    return ItemizedReceiptLine(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      amountMinor: amountMinor ?? this.amountMinor,
+      assignedMemberIds: assignedMemberIds ?? this.assignedMemberIds,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'amountMinor': amountMinor,
+        'assignedMemberIds': assignedMemberIds,
+      };
+
+  factory ItemizedReceiptLine.fromJson(Map<String, dynamic> json) =>
+      ItemizedReceiptLine(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        amountMinor: json['amountMinor'] as int,
+        assignedMemberIds: List<String>.from(
+          (json['assignedMemberIds'] as List<dynamic>?) ?? const [],
+        ),
+      );
+}
+
+class ItemizedReceiptPayload {
+  const ItemizedReceiptPayload({
+    this.items = const [],
+    this.taxMinor = 0,
+    this.tipMinor = 0,
+    this.discountMinor = 0,
+    this.splitExtrasProportionally = true,
+  });
+
+  final List<ItemizedReceiptLine> items;
+  final int taxMinor;
+  final int tipMinor;
+  final int discountMinor;
+  final bool splitExtrasProportionally;
+
+  ItemizedReceiptPayload copyWith({
+    List<ItemizedReceiptLine>? items,
+    int? taxMinor,
+    int? tipMinor,
+    int? discountMinor,
+    bool? splitExtrasProportionally,
+  }) {
+    return ItemizedReceiptPayload(
+      items: items ?? this.items,
+      taxMinor: taxMinor ?? this.taxMinor,
+      tipMinor: tipMinor ?? this.tipMinor,
+      discountMinor: discountMinor ?? this.discountMinor,
+      splitExtrasProportionally:
+          splitExtrasProportionally ?? this.splitExtrasProportionally,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'items': items.map((item) => item.toJson()).toList(),
+        'taxMinor': taxMinor,
+        'tipMinor': tipMinor,
+        'discountMinor': discountMinor,
+        'splitExtrasProportionally': splitExtrasProportionally,
+      };
+
+  factory ItemizedReceiptPayload.fromJson(Map<String, dynamic> json) {
+    final rawItems = (json['items'] as List<dynamic>?) ?? const [];
+    return ItemizedReceiptPayload(
+      items: rawItems
+          .map(
+            (e) => ItemizedReceiptLine.fromJson(
+              e is Map<String, dynamic>
+                  ? e
+                  : Map<String, dynamic>.from(e as Map),
+            ),
+          )
+          .toList(),
+      taxMinor: (json['taxMinor'] as int?) ?? 0,
+      tipMinor: (json['tipMinor'] as int?) ?? 0,
+      discountMinor: (json['discountMinor'] as int?) ?? 0,
+      splitExtrasProportionally:
+          (json['splitExtrasProportionally'] as bool?) ?? true,
+    );
+  }
+}
+
 class Expense {
   const Expense({
     required this.id,
@@ -197,6 +303,13 @@ class Expense {
     this.notes,
     this.receiptDriveFileId,
     this.isDeleted = false,
+    this.fxBaseCurrency,
+    this.fxQuoteCurrency,
+    this.fxRateMicros,
+    this.fxRateDate,
+    this.receiptLocalId,
+    this.itemizedPayload,
+    this.recurringRuleId,
   });
 
   final String id;
@@ -214,6 +327,26 @@ class Expense {
   final String? notes;
   final String? receiptDriveFileId;
   final bool isDeleted;
+  final String? fxBaseCurrency;
+  final String? fxQuoteCurrency;
+  final int? fxRateMicros;
+  final String? fxRateDate;
+  final String? receiptLocalId;
+  final ItemizedReceiptPayload? itemizedPayload;
+  final String? recurringRuleId;
+
+  bool get hasReceipt =>
+      (receiptLocalId != null && receiptLocalId!.trim().isNotEmpty) ||
+      (receiptDriveFileId != null && receiptDriveFileId!.trim().isNotEmpty);
+
+  bool get hasPhase2Fields =>
+      fxBaseCurrency != null ||
+      fxQuoteCurrency != null ||
+      fxRateMicros != null ||
+      fxRateDate != null ||
+      receiptLocalId != null ||
+      itemizedPayload != null ||
+      recurringRuleId != null;
 
   Expense copyWith({
     String? id,
@@ -233,6 +366,21 @@ class Expense {
     String? receiptDriveFileId,
     bool clearReceiptDriveFileId = false,
     bool? isDeleted,
+    String? fxBaseCurrency,
+    bool clearFxBaseCurrency = false,
+    String? fxQuoteCurrency,
+    bool clearFxQuoteCurrency = false,
+    int? fxRateMicros,
+    bool clearFxRateMicros = false,
+    String? fxRateDate,
+    bool clearFxRateDate = false,
+    bool clearFxSnapshot = false,
+    String? receiptLocalId,
+    bool clearReceiptLocalId = false,
+    ItemizedReceiptPayload? itemizedPayload,
+    bool clearItemizedPayload = false,
+    String? recurringRuleId,
+    bool clearRecurringRuleId = false,
   }) {
     return Expense(
       id: id ?? this.id,
@@ -252,6 +400,26 @@ class Expense {
           ? null
           : (receiptDriveFileId ?? this.receiptDriveFileId),
       isDeleted: isDeleted ?? this.isDeleted,
+      fxBaseCurrency: (clearFxSnapshot || clearFxBaseCurrency)
+          ? null
+          : (fxBaseCurrency ?? this.fxBaseCurrency),
+      fxQuoteCurrency: (clearFxSnapshot || clearFxQuoteCurrency)
+          ? null
+          : (fxQuoteCurrency ?? this.fxQuoteCurrency),
+      fxRateMicros: (clearFxSnapshot || clearFxRateMicros)
+          ? null
+          : (fxRateMicros ?? this.fxRateMicros),
+      fxRateDate: (clearFxSnapshot || clearFxRateDate)
+          ? null
+          : (fxRateDate ?? this.fxRateDate),
+      receiptLocalId:
+          clearReceiptLocalId ? null : (receiptLocalId ?? this.receiptLocalId),
+      itemizedPayload: clearItemizedPayload
+          ? null
+          : (itemizedPayload ?? this.itemizedPayload),
+      recurringRuleId: clearRecurringRuleId
+          ? null
+          : (recurringRuleId ?? this.recurringRuleId),
     );
   }
 
@@ -271,29 +439,55 @@ class Expense {
         'notes': notes,
         'receiptDriveFileId': receiptDriveFileId,
         'isDeleted': isDeleted,
+        'fxBaseCurrency': fxBaseCurrency,
+        'fxQuoteCurrency': fxQuoteCurrency,
+        'fxRateMicros': fxRateMicros,
+        'fxRateDate': fxRateDate,
+        'receiptLocalId': receiptLocalId,
+        'itemizedPayload': itemizedPayload?.toJson(),
+        'recurringRuleId': recurringRuleId,
       };
 
-  factory Expense.fromJson(Map<String, dynamic> json) => Expense(
-        id: json['id'] as String,
-        groupId: json['groupId'] as String,
-        title: json['title'] as String,
-        amountMinor: json['amountMinor'] as int,
-        currency: json['currency'] as String,
-        category: (json['category'] as String?) ?? 'General',
-        expenseDateMillis: json['expenseDateMillis'] as int,
-        splitMode: SplitMode.values.byName(json['splitMode'] as String),
-        payers: (json['payers'] as List<dynamic>)
-            .map((e) => ExpensePayer.fromJson(e as Map<String, dynamic>))
-            .toList(),
-        splits: (json['splits'] as List<dynamic>)
-            .map((e) => ExpenseSplit.fromJson(e as Map<String, dynamic>))
-            .toList(),
-        updatedBy: json['updatedBy'] as String,
-        hlcTimestamp: json['hlcTimestamp'] as String,
-        notes: json['notes'] as String?,
-        receiptDriveFileId: json['receiptDriveFileId'] as String?,
-        isDeleted: (json['isDeleted'] as bool?) ?? false,
+  factory Expense.fromJson(Map<String, dynamic> json) {
+    final rawItemized = json['itemizedPayload'];
+    ItemizedReceiptPayload? parsedItemized;
+    if (rawItemized is Map<String, dynamic>) {
+      parsedItemized = ItemizedReceiptPayload.fromJson(rawItemized);
+    } else if (rawItemized is Map) {
+      parsedItemized = ItemizedReceiptPayload.fromJson(
+        Map<String, dynamic>.from(rawItemized),
       );
+    }
+
+    return Expense(
+      id: json['id'] as String,
+      groupId: json['groupId'] as String,
+      title: json['title'] as String,
+      amountMinor: json['amountMinor'] as int,
+      currency: json['currency'] as String,
+      category: (json['category'] as String?) ?? 'General',
+      expenseDateMillis: json['expenseDateMillis'] as int,
+      splitMode: SplitMode.values.byName(json['splitMode'] as String),
+      payers: (json['payers'] as List<dynamic>)
+          .map((e) => ExpensePayer.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      splits: (json['splits'] as List<dynamic>)
+          .map((e) => ExpenseSplit.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      updatedBy: json['updatedBy'] as String,
+      hlcTimestamp: json['hlcTimestamp'] as String,
+      notes: json['notes'] as String?,
+      receiptDriveFileId: json['receiptDriveFileId'] as String?,
+      isDeleted: (json['isDeleted'] as bool?) ?? false,
+      fxBaseCurrency: json['fxBaseCurrency'] as String?,
+      fxQuoteCurrency: json['fxQuoteCurrency'] as String?,
+      fxRateMicros: json['fxRateMicros'] as int?,
+      fxRateDate: json['fxRateDate'] as String?,
+      receiptLocalId: json['receiptLocalId'] as String?,
+      itemizedPayload: parsedItemized,
+      recurringRuleId: json['recurringRuleId'] as String?,
+    );
+  }
 }
 
 class Settlement {
@@ -388,6 +582,9 @@ class Settlement {
 }
 
 class SyncOperation {
+  static const int minSupportedSchemaVersion = 1;
+  static const int maxSupportedSchemaVersion = 2;
+
   const SyncOperation({
     this.schemaVersion = 1,
     required this.opId,
@@ -407,6 +604,13 @@ class SyncOperation {
   final String hlcTimestamp;
   final SyncOpType type;
   final Map<String, dynamic> payload;
+
+  bool get isSupportedSchemaVersion =>
+      schemaVersion >= minSupportedSchemaVersion &&
+      schemaVersion <= maxSupportedSchemaVersion;
+
+  static int schemaVersionForExpense(Expense expense) =>
+      expense.hasPhase2Fields ? 2 : 1;
 
   Map<String, dynamic> toJson() => {
         'schemaVersion': schemaVersion,

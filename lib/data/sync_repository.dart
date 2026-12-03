@@ -151,4 +151,9 @@ abstract class SyncRepository {
     required String receiptId,
     required Uint8List jpegBytes,
   });
+
+  /// Downloads compressed receipt JPEG bytes from remote storage by [remoteFileId].
+  Future<Uint8List> downloadReceipt({
+    required String remoteFileId,
+  });
 }

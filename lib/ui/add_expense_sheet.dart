@@ -1,5 +1,8 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 
 import '../domain/models.dart';
@@ -7,17 +10,25 @@ import '../domain/money.dart';
 import '../domain/split_calculator.dart';
 import '../state/ledger_providers.dart';
 import 'display_name_helper.dart';
+import 'ocr_review_sheet.dart';
+import 'receipt_viewer_screen.dart';
 import 'theme.dart';
+
+typedef ReceiptImagePicker = Future<String?> Function(ImageSource source);
+
+enum _ReceiptSourceChoice { attached, camera, gallery }
 
 class AddExpenseSheet extends ConsumerStatefulWidget {
   const AddExpenseSheet({
     super.key,
     required this.group,
     this.expenseToEdit,
+    this.pickImagePath,
   });
 
   final ExpenseGroup group;
   final Expense? expenseToEdit;
+  final ReceiptImagePicker? pickImagePath;
 
   @override
   ConsumerState<AddExpenseSheet> createState() => _AddExpenseSheetState();
@@ -27,18 +38,38 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
   final _titleController = TextEditingController();
   final _amountController = TextEditingController();
   final _notesController = TextEditingController();
+  final _fxRateController = TextEditingController();
   final Map<String, TextEditingController> _memberControllers = {};
   final Map<String, TextEditingController> _payerControllers = {};
 
   late final List<String> _allMembers;
   late final Set<String> _includedMembers;
   late String _payerId;
+  late String _currency;
   bool _multiplePayers = false;
   SplitMode _splitMode = SplitMode.equal;
   String _category = 'Food & Drink';
   late DateTime _selectedDate;
   String? _validationError;
   bool _submitting = false;
+
+  // FX snapshot state (when _currency != _groupCurrency)
+  String? _fxRateDate;
+  bool _fxLoading = false;
+  bool _fxIsStale = false;
+  bool _fxEditingRate = false;
+  bool _fxLoadFailed = false;
+  bool _fxRateEditedByUser = false;
+  int _fxRequestGen = 0;
+
+  // Receipt & on-device OCR state
+  String? _receiptLocalId;
+  String? _receiptLocalPath;
+  int? _receiptSizeBytes;
+  String? _existingReceiptDriveFileId;
+  bool _receiptRemoved = false;
+  bool _receiptBusy = false;
+  String? _receiptStatusBanner;
 
   static const _categories = [
     'Food & Drink',
@@ -52,13 +83,20 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
 
   bool get _isEditing => widget.expenseToEdit != null;
 
-  String get _currency =>
-      widget.expenseToEdit?.currency ?? widget.group.defaultCurrency;
+  String get _groupCurrency {
+    final normalized = widget.group.defaultCurrency.trim().toUpperCase();
+    return normalized.isEmpty ? 'USD' : normalized;
+  }
+
+  bool get _isForeignCurrency => _currency != _groupCurrency;
 
   @override
   void initState() {
     super.initState();
     final edit = widget.expenseToEdit;
+    final rawCurrency =
+        (edit?.currency ?? widget.group.defaultCurrency).trim().toUpperCase();
+    _currency = rawCurrency.isEmpty ? 'USD' : rawCurrency;
 
     final memberSet = <String>{...widget.group.memberIds};
     if (edit != null) {
@@ -132,6 +170,28 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
             break;
         }
       }
+
+      _receiptLocalId = edit.receiptLocalId;
+      _existingReceiptDriveFileId = edit.receiptDriveFileId;
+      if (_receiptLocalId != null && _receiptLocalId!.trim().isNotEmpty) {
+        Future.microtask(
+          () => _resolveExistingReceiptThumbnail(_receiptLocalId!),
+        );
+      }
+
+      if (_isForeignCurrency) {
+        if (_hasMatchingEditSnapshot(edit, _currency)) {
+          _fxRateController.text = Money.formatFxRateMicros(
+            edit.fxRateMicros!,
+            minFractionDigits: 2,
+          );
+          _fxRateDate = edit.fxRateDate;
+        } else {
+          Future.microtask(() {
+            if (mounted) _loadFxRate();
+          });
+        }
+      }
     } else {
       _payerId = _allMembers.isNotEmpty ? _allMembers.first : '';
       _includedMembers = _allMembers.toSet();
@@ -144,6 +204,7 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
     _titleController.dispose();
     _amountController.dispose();
     _notesController.dispose();
+    _fxRateController.dispose();
     for (final c in _memberControllers.values) {
       c.dispose();
     }
@@ -151,6 +212,150 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
       c.dispose();
     }
     super.dispose();
+  }
+
+  bool _hasMatchingEditSnapshot(Expense edit, String currencyCode) {
+    final rate = edit.fxRateMicros;
+    if (rate == null || rate <= 0) return false;
+    final base = edit.fxBaseCurrency?.trim().toUpperCase();
+    final quote = edit.fxQuoteCurrency?.trim().toUpperCase();
+    return (base == null || base == currencyCode) &&
+        (quote == null || quote == _groupCurrency);
+  }
+
+  String _todayIsoDate() {
+    final now = DateTime.now().toUtc();
+    final y = now.year.toString().padLeft(4, '0');
+    final m = now.month.toString().padLeft(2, '0');
+    final d = now.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
+  }
+
+  Future<void> _resolveExistingReceiptThumbnail(String localId) async {
+    try {
+      final path = await ref
+          .read(ledgerProvider.notifier)
+          .receiptService
+          .getCachedReceiptPath(localId);
+      if (!mounted || path == null) return;
+      final file = File(path);
+      if (!await file.exists()) return;
+      final length = await file.length();
+      if (!mounted || length <= 0) return;
+      setState(() {
+        if (_receiptLocalId == localId && !_receiptRemoved) {
+          _receiptLocalPath = path;
+          _receiptSizeBytes = length;
+        }
+      });
+    } catch (_) {
+      // Non-fatal: ReceiptViewerScreen will fetch from Drive if available.
+    }
+  }
+
+  void _onCurrencyChanged(String nextRaw) {
+    final nextCurrency = nextRaw.trim().toUpperCase();
+    if (nextCurrency.isEmpty || nextCurrency == _currency) return;
+
+    setState(() {
+      _currency = nextCurrency;
+      _validationError = null;
+    });
+
+    if (nextCurrency == _groupCurrency) {
+      _fxRequestGen++;
+      setState(() {
+        _fxLoading = false;
+        _fxRateController.clear();
+        _fxRateDate = null;
+        _fxIsStale = false;
+        _fxEditingRate = false;
+        _fxLoadFailed = false;
+        _fxRateEditedByUser = false;
+      });
+      return;
+    }
+
+    final edit = widget.expenseToEdit;
+    if (edit != null &&
+        edit.currency.trim().toUpperCase() == nextCurrency &&
+        _hasMatchingEditSnapshot(edit, nextCurrency)) {
+      _fxRequestGen++;
+      setState(() {
+        _fxLoading = false;
+        _fxRateController.text = Money.formatFxRateMicros(
+          edit.fxRateMicros!,
+          minFractionDigits: 2,
+        );
+        _fxRateDate = edit.fxRateDate;
+        _fxIsStale = false;
+        _fxEditingRate = false;
+        _fxLoadFailed = false;
+        _fxRateEditedByUser = false;
+      });
+      return;
+    }
+
+    _loadFxRate();
+  }
+
+  Future<void> _loadFxRate() async {
+    if (!_isForeignCurrency) return;
+    final gen = ++_fxRequestGen;
+    final from = _currency;
+    final to = _groupCurrency;
+
+    setState(() {
+      _fxLoading = true;
+      _fxLoadFailed = false;
+      _fxRateEditedByUser = false;
+    });
+
+    try {
+      final quote = await ref
+          .read(ledgerProvider.notifier)
+          .fxRateService
+          .getRate(fromCurrency: from, toCurrency: to);
+      if (!mounted || gen != _fxRequestGen) return;
+      if (quote != null) {
+        setState(() {
+          _fxLoading = false;
+          _fxRateController.text = Money.formatFxRateMicros(
+            quote.rateMicros,
+            minFractionDigits: 2,
+          );
+          _fxRateDate = quote.rateDate;
+          _fxIsStale = quote.isStale;
+          _fxLoadFailed = false;
+        });
+      } else {
+        setState(() {
+          _fxLoading = false;
+          _fxRateController.clear();
+          _fxRateDate = null;
+          _fxIsStale = false;
+          _fxLoadFailed = true;
+          _fxEditingRate = true;
+        });
+      }
+    } catch (_) {
+      if (!mounted || gen != _fxRequestGen) return;
+      setState(() {
+        _fxLoading = false;
+        _fxLoadFailed = true;
+        _fxEditingRate = true;
+      });
+    }
+  }
+
+  int? _currentFxRateMicros() {
+    final raw = _fxRateController.text.trim();
+    if (raw.isEmpty) return null;
+    try {
+      return Money.parseFxRateToMicros(raw);
+    } on FormatException {
+      return null;
+    }
   }
 
   String _formatMoneyInput(Money money) {
@@ -189,6 +394,228 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
         _selectedDate = DateTime(picked.year, picked.month, picked.day, 12);
       });
     }
+  }
+
+  Future<String?> _pickImagePath(ImageSource source) async {
+    if (widget.pickImagePath != null) {
+      return widget.pickImagePath!(source);
+    }
+    final picker = ImagePicker();
+    final picked = await picker.pickImage(source: source);
+    return picked?.path;
+  }
+
+  Future<_ReceiptSourceChoice?> _chooseReceiptSource({
+    required bool allowAttached,
+  }) {
+    return showModalBottomSheet<_ReceiptSourceChoice>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (allowAttached)
+              ListTile(
+                leading: const Icon(Icons.receipt_long_outlined),
+                title: const Text('Scan Attached Receipt'),
+                onTap: () =>
+                    Navigator.of(ctx).pop(_ReceiptSourceChoice.attached),
+              ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('Camera'),
+              onTap: () => Navigator.of(ctx).pop(_ReceiptSourceChoice.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Photo Library'),
+              onTap: () => Navigator.of(ctx).pop(_ReceiptSourceChoice.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _attachReceipt() async {
+    if (_receiptBusy || _submitting) return;
+    final choice = await _chooseReceiptSource(allowAttached: false);
+    if (choice == null || !mounted) return;
+
+    final source = choice == _ReceiptSourceChoice.camera
+        ? ImageSource.camera
+        : ImageSource.gallery;
+    try {
+      final path = await _pickImagePath(source);
+      if (path == null || path.trim().isEmpty || !mounted) return;
+
+      setState(() {
+        _receiptBusy = true;
+        _receiptStatusBanner = 'Compressing receipt on device...';
+        _validationError = null;
+      });
+
+      final stored = await ref
+          .read(ledgerProvider.notifier)
+          .attachAndCompressReceipt(path);
+      if (!mounted) return;
+      setState(() {
+        _receiptLocalId = stored.receiptLocalId;
+        _receiptLocalPath = stored.localPath;
+        _receiptSizeBytes = stored.sizeBytes;
+        _receiptRemoved = false;
+        _receiptBusy = false;
+        _receiptStatusBanner = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _receiptBusy = false;
+        _receiptStatusBanner = null;
+        _validationError = 'Could not attach receipt: $e';
+      });
+    }
+  }
+
+  Future<void> _scanReceipt() async {
+    if (_receiptBusy || _submitting) return;
+    final hasAttached = _receiptLocalPath != null &&
+        _receiptLocalPath!.isNotEmpty &&
+        File(_receiptLocalPath!).existsSync();
+    final choice = await _chooseReceiptSource(allowAttached: hasAttached);
+    if (choice == null || !mounted) return;
+
+    try {
+      String? scanPath;
+      if (choice == _ReceiptSourceChoice.attached && hasAttached) {
+        scanPath = _receiptLocalPath;
+      } else {
+        final source = choice == _ReceiptSourceChoice.camera
+            ? ImageSource.camera
+            : ImageSource.gallery;
+        final pickedPath = await _pickImagePath(source);
+        if (pickedPath == null || pickedPath.trim().isEmpty || !mounted) return;
+
+        setState(() {
+          _receiptBusy = true;
+          _receiptStatusBanner = 'Scanning receipt on your device...';
+          _validationError = null;
+        });
+
+        final stored = await ref
+            .read(ledgerProvider.notifier)
+            .attachAndCompressReceipt(pickedPath);
+        if (!mounted) return;
+        setState(() {
+          _receiptLocalId = stored.receiptLocalId;
+          _receiptLocalPath = stored.localPath;
+          _receiptSizeBytes = stored.sizeBytes;
+          _receiptRemoved = false;
+        });
+        scanPath = stored.localPath;
+      }
+
+      if (scanPath == null || !mounted) return;
+      setState(() {
+        _receiptBusy = true;
+        _receiptStatusBanner = 'Scanning receipt on your device...';
+        _validationError = null;
+      });
+
+      final draft = await ref
+          .read(ledgerProvider.notifier)
+          .scanReceiptOnDevice(scanPath, currencyCode: _currency);
+      if (!mounted) return;
+
+      setState(() {
+        _receiptBusy = false;
+        _receiptStatusBanner = null;
+      });
+
+      final confirmed = await showModalBottomSheet<OcrReviewResult>(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) => OcrReviewSheet(
+          draft: draft,
+          currencyCode: _currency,
+        ),
+      );
+      if (!mounted || confirmed == null) return;
+
+      setState(() {
+        if (confirmed.title != null && confirmed.title!.isNotEmpty) {
+          _titleController.text = confirmed.title!;
+        }
+        if (confirmed.grandTotalMinor != null &&
+            confirmed.grandTotalMinor! > 0) {
+          _amountController.text = _formatMoneyInput(
+            Money(minorUnits: confirmed.grandTotalMinor!, currency: _currency),
+          );
+        }
+        if (confirmed.receiptDate != null) {
+          _selectedDate = confirmed.receiptDate!;
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _receiptBusy = false;
+        _receiptStatusBanner = null;
+        _validationError = 'Could not scan receipt: $e';
+      });
+    }
+  }
+
+  void _removeReceipt() {
+    setState(() {
+      _receiptLocalId = null;
+      _receiptLocalPath = null;
+      _receiptSizeBytes = null;
+      _receiptRemoved = true;
+    });
+  }
+
+  void _openReceiptViewer() {
+    final driveId = _receiptRemoved ? null : _existingReceiptDriveFileId;
+    if (_receiptLocalId == null &&
+        (driveId == null || driveId.trim().isEmpty)) {
+      return;
+    }
+
+    final previewTitle = _titleController.text.trim().isEmpty
+        ? 'Receipt Preview'
+        : _titleController.text.trim();
+    final previewExpense = (widget.expenseToEdit ??
+            Expense(
+              id: 'preview',
+              groupId: widget.group.id,
+              title: previewTitle,
+              amountMinor: 1,
+              currency: _currency,
+              category: _category,
+              expenseDateMillis: _selectedDate.millisecondsSinceEpoch,
+              splitMode: _splitMode,
+              payers: const [],
+              splits: const [],
+              updatedBy: '',
+              hlcTimestamp: '',
+            ))
+        .copyWith(
+      title: previewTitle,
+      receiptLocalId: _receiptLocalId,
+      clearReceiptLocalId: _receiptLocalId == null,
+      receiptDriveFileId: driveId,
+      clearReceiptDriveFileId: driveId == null,
+    );
+
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ReceiptViewerScreen(
+          expense: previewExpense,
+          initialLocalPath: _receiptLocalPath,
+        ),
+      ),
+    );
   }
 
   void _onSplitModeChanged(SplitMode mode) {
@@ -359,7 +786,8 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
         final remFormatted =
             Money(minorUnits: rem, currency: _currency).format();
         return (
-          text: 'Remaining $remFormatted split equally among ${participants.length}',
+          text:
+              'Remaining $remFormatted split equally among ${participants.length}',
           isError: false,
         );
     }
@@ -385,7 +813,8 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
       }
     }
     if (payers.isEmpty || paidSum != totalMinor) {
-      final totalFmt = Money(minorUnits: totalMinor, currency: _currency).format();
+      final totalFmt =
+          Money(minorUnits: totalMinor, currency: _currency).format();
       final paidFmt = Money(minorUnits: paidSum, currency: _currency).format();
       throw FormatException('Payers sum ($paidFmt) must equal $totalFmt');
     }
@@ -402,6 +831,35 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
       final money = Money.parseMajor(_amountController.text, _currency);
       if (money.minorUnits <= 0) {
         throw const FormatException('Amount must be greater than zero');
+      }
+
+      String? fxBaseCurrency;
+      String? fxQuoteCurrency;
+      int? fxRateMicros;
+      String? fxRateDate;
+      if (_isForeignCurrency) {
+        final rawRate = _fxRateController.text.trim();
+        if (rawRate.isNotEmpty) {
+          fxRateMicros = Money.parseFxRateToMicros(rawRate);
+          fxBaseCurrency = _currency;
+          fxQuoteCurrency = _groupCurrency;
+          fxRateDate = _fxRateDate ?? _todayIsoDate();
+          if (_fxRateEditedByUser) {
+            try {
+              await ref
+                  .read(ledgerProvider.notifier)
+                  .fxRateService
+                  .saveManualRate(
+                    fromCurrency: _currency,
+                    toCurrency: _groupCurrency,
+                    rateMicros: fxRateMicros,
+                    rateDate: fxRateDate,
+                  );
+            } catch (_) {
+              // Expense snapshot persists even if local FX cache write fails.
+            }
+          }
+        }
       }
 
       final members = _selectedMembers;
@@ -475,8 +933,13 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
       final dateMillis = _selectedDate.toUtc().millisecondsSinceEpoch;
 
       if (_isEditing) {
+        final edit = widget.expenseToEdit!;
+        final isRemovingReceipt = _receiptRemoved && _receiptLocalId == null;
+        final isReplacingReceipt =
+            _receiptLocalId != null && _receiptLocalId != edit.receiptLocalId;
+
         await ref.read(ledgerProvider.notifier).updateExpense(
-              widget.expenseToEdit!.copyWith(
+              edit.copyWith(
                 title: title,
                 amountMinor: money.minorUnits,
                 currency: _currency,
@@ -487,7 +950,17 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
                 splits: splits,
                 notes: notesValue,
                 clearNotes: notesValue == null,
+                fxBaseCurrency: _isForeignCurrency ? fxBaseCurrency : null,
+                fxQuoteCurrency: _isForeignCurrency ? fxQuoteCurrency : null,
+                fxRateMicros: _isForeignCurrency ? fxRateMicros : null,
+                fxRateDate: _isForeignCurrency ? fxRateDate : null,
+                clearFxSnapshot: !_isForeignCurrency || fxRateMicros == null,
+                receiptLocalId: isReplacingReceipt ? _receiptLocalId : null,
+                clearReceiptLocalId: isRemovingReceipt,
+                clearReceiptDriveFileId:
+                    isRemovingReceipt || isReplacingReceipt,
               ),
+              receiptLocalPath: isRemovingReceipt ? null : _receiptLocalPath,
             );
       } else {
         await ref.read(ledgerProvider.notifier).addExpense(
@@ -501,6 +974,12 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
               splits: splits,
               expenseDateMillis: dateMillis,
               notes: notesValue,
+              fxBaseCurrency: fxBaseCurrency,
+              fxQuoteCurrency: fxQuoteCurrency,
+              fxRateMicros: fxRateMicros,
+              fxRateDate: fxRateDate,
+              receiptLocalId: _receiptLocalId,
+              receiptLocalPath: _receiptLocalPath,
             );
       }
 
@@ -518,6 +997,285 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
     }
   }
 
+  Widget _buildFxSnapshotCard(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final rateMicros = _currentFxRateMicros();
+
+    int? amountMinor;
+    final rawAmount = _amountController.text.trim();
+    if (rawAmount.isNotEmpty) {
+      try {
+        final parsed = Money.parseMajor(rawAmount, _currency);
+        if (parsed.minorUnits > 0) {
+          amountMinor = parsed.minorUnits;
+        }
+      } on FormatException {
+        amountMinor = null;
+      }
+    }
+
+    String? convertedPreview;
+    if (amountMinor != null && rateMicros != null) {
+      final convertedMinor = Money.convertWithMicros(
+        amountMinor: amountMinor,
+        fromCurrency: _currency,
+        toCurrency: _groupCurrency,
+        fxRateMicros: rateMicros,
+      );
+      convertedPreview = Money(
+        minorUnits: convertedMinor,
+        currency: _groupCurrency,
+      ).format();
+    }
+
+    final rawRate = _fxRateController.text.trim();
+    final rateInputError =
+        rawRate.isNotEmpty && rateMicros == null ? 'Enter a positive rate' : null;
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.currency_exchange,
+                  size: 18,
+                  color: scheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Exchange Rate Snapshot (Free • ECB)',
+                    style: textTheme.labelLarge,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Refresh FX rate',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _fxLoading ? null : _loadFxRate,
+                  icon: const Icon(Icons.refresh, size: 18),
+                ),
+                TextButton(
+                  onPressed: () =>
+                      setState(() => _fxEditingRate = !_fxEditingRate),
+                  child: Text(_fxEditingRate ? 'Done' : 'Edit rate'),
+                ),
+              ],
+            ),
+            if (_fxLoading) ...[
+              const SizedBox(height: 6),
+              const LinearProgressIndicator(),
+              const SizedBox(height: 6),
+              Text(
+                'Loading daily rate for $_currency → $_groupCurrency...',
+                style: textTheme.bodySmall,
+              ),
+            ] else ...[
+              if (rateMicros != null)
+                Text(
+                  '1 $_currency = ${Money.formatFxRateMicros(rateMicros)} $_groupCurrency'
+                  '${_fxRateDate != null ? ' ($_fxRateDate)' : ''}',
+                  style: textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              if (convertedPreview != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  'Converted summary: $convertedPreview',
+                  style: textTheme.bodySmall?.copyWith(
+                    color: scheme.primary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+              if (_fxEditingRate) ...[
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _fxRateController,
+                  onChanged: (_) {
+                    setState(() {
+                      _fxRateEditedByUser = true;
+                      _fxRateDate = _todayIsoDate();
+                      _fxIsStale = false;
+                    });
+                  },
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  decoration: InputDecoration(
+                    labelText: 'Custom rate (1 $_currency in $_groupCurrency)',
+                    hintText: 'e.g., 1.0850',
+                    errorText: rateInputError,
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ],
+              if (_fxIsStale && _fxRateDate != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Offline? Enter custom rate or use last cached rate from $_fxRateDate.',
+                  style: textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ] else if (_fxLoadFailed || rateMicros == null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Offline? Enter custom rate or use last cached rate from ${_fxRateDate ?? 'cache'}.',
+                  style: textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildReceiptSection(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final hasActiveDrive = !_receiptRemoved &&
+        _existingReceiptDriveFileId != null &&
+        _existingReceiptDriveFileId!.trim().isNotEmpty;
+    final hasReceiptAttachment = _receiptLocalId != null || hasActiveDrive;
+    final hasLocalImage = _receiptLocalPath != null &&
+        _receiptLocalPath!.isNotEmpty &&
+        File(_receiptLocalPath!).existsSync();
+
+    String statusLabel;
+    if (_receiptSizeBytes != null) {
+      final kb = (_receiptSizeBytes! / 1024).ceil();
+      statusLabel = 'Compressed ($kb KB • ≤ 500 KB)';
+    } else if (hasActiveDrive &&
+        _receiptLocalId == widget.expenseToEdit?.receiptLocalId) {
+      statusLabel = 'Stored in your Drive';
+    } else {
+      statusLabel = 'Pending upload — will sync when online';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              onPressed: _receiptBusy || _submitting ? null : _attachReceipt,
+              icon: const Icon(Icons.attach_file),
+              label: const Text('Attach Receipt'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _receiptBusy || _submitting ? null : _scanReceipt,
+              icon: const Icon(Icons.document_scanner_outlined),
+              label: const Text('Scan Receipt (On-Device)'),
+            ),
+          ],
+        ),
+        if (_receiptStatusBanner != null) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _receiptStatusBanner!,
+                  style: textTheme.bodySmall,
+                ),
+              ),
+            ],
+          ),
+        ],
+        if (hasReceiptAttachment) ...[
+          const SizedBox(height: 8),
+          Card(
+            margin: EdgeInsets.zero,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: _openReceiptViewer,
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: hasLocalImage
+                          ? Image.file(
+                              File(_receiptLocalPath!),
+                              width: 52,
+                              height: 52,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(
+                                width: 52,
+                                height: 52,
+                                color: scheme.surfaceContainerHighest,
+                                child: const Icon(Icons.receipt_long),
+                              ),
+                            )
+                          : Container(
+                              width: 52,
+                              height: 52,
+                              color: scheme.surfaceContainerHighest,
+                              child: const Icon(Icons.receipt_long),
+                            ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Receipt Attached',
+                            style: textTheme.titleSmall,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            statusLabel,
+                            style: textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Tap to view full-screen',
+                            style: textTheme.labelSmall?.copyWith(
+                              color: scheme.primary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: _receiptBusy ? null : _removeReceipt,
+                      child: Text(
+                        'Remove',
+                        style: TextStyle(color: scheme.error),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(ledgerProvider);
@@ -525,6 +1283,9 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
     final categoryItems = _categories.contains(_category)
         ? _categories
         : [..._categories, _category];
+    final currencyOptions = CurrencySpec.supported.containsKey(_currency)
+        ? CurrencySpec.supported.keys.toList()
+        : [_currency, ...CurrencySpec.supported.keys];
     final liveStatus = _buildLiveStatus();
 
     return Padding(
@@ -564,23 +1325,48 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
                     ),
                   ),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
+                const SizedBox(width: 8),
+                SizedBox(
+                  width: 112,
                   child: DropdownButtonFormField<String>(
-                    value: _category,
+                    value: _currency,
+                    isExpanded: true,
                     decoration: const InputDecoration(
-                      labelText: 'Category',
+                      labelText: 'Currency',
                       border: OutlineInputBorder(),
                     ),
-                    items: categoryItems
-                        .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                    items: currencyOptions
+                        .map(
+                          (c) => DropdownMenuItem(
+                            value: c,
+                            child: Text(c),
+                          ),
+                        )
                         .toList(),
                     onChanged: (v) {
-                      if (v != null) setState(() => _category = v);
+                      if (v != null) _onCurrencyChanged(v);
                     },
                   ),
                 ),
               ],
+            ),
+            if (_isForeignCurrency) ...[
+              const SizedBox(height: 10),
+              _buildFxSnapshotCard(context),
+            ],
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String>(
+              value: _category,
+              decoration: const InputDecoration(
+                labelText: 'Category',
+                border: OutlineInputBorder(),
+              ),
+              items: categoryItems
+                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                  .toList(),
+              onChanged: (v) {
+                if (v != null) setState(() => _category = v);
+              },
             ),
             const SizedBox(height: 10),
             OutlinedButton.icon(
@@ -590,6 +1376,8 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
                 'Date: ${DateFormat.yMMMd().format(_selectedDate)}',
               ),
             ),
+            const SizedBox(height: 10),
+            _buildReceiptSection(context),
             const SizedBox(height: 8),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,

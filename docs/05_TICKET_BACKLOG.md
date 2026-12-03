@@ -11,8 +11,8 @@
 | Sprint | Phase | Ticket IDs |
 | :--- | :--- | :--- |
 | **Sprint 0** | Planning & Architecture *(Completed)* | `BA-001`, `BA-002`, `ARCH-001`, `ARCH-002`, `ARCH-003`, `QA-001` |
-| **Sprint 1** | Phase 1 MVP Core Part 1 | `ARCH-101`, `ARCH-102`, `CORE-103`, `DOM-106`, `UI-104`, `UI-105`, `QA-107`, `QA-108`, `QA-109` |
-| **Sprint 2** | Phase 1 MVP Core Part 2 | `CORE-201`, `UI-202`, `UI-203`, `UI-204`, `QA-205` |
+| **Sprint 1** | Phase 1 MVP Core Part 1 *(Code & CI Done; `QA-109` physical 2-device E2E pending)* | `ARCH-101`, `ARCH-102`, `CORE-103`, `DOM-106`, `UI-104`, `UI-105`, `QA-107`, `QA-108`, `QA-109` |
+| **Sprint 2** | Phase 1 MVP Core Part 2 *(Completed — CI Verified `d01b563`)* | `CORE-201`, `UI-202`, `UI-203`, `UI-204`, `QA-205` |
 | **Sprint 3** | Phase 2 Pro Part 1 (FX, Receipts, OCR) | `ARCH-301`, `CORE-302`, `CORE-303`, `CORE-304`, `UI-305`, `QA-306` |
 | **Sprint 4** | Phase 2 Pro Part 2 (Itemized, Recurring, Charts, Export) | `DOM-401`, `CORE-402`, `CORE-403`, `UI-404`, `UI-405`, `QA-406` |
 | **Sprint 5** | Phase 3 Polish Part 1 (Widgets, Reminders/UPI, E2EE) | `ARCH-501`, `CORE-502`, `UI-503`, `QA-504` |
@@ -79,7 +79,7 @@
 
 ---
 
-## Sprint 1: Phase 1 MVP Core Part 1 — Sync Resolution, Data Integrity, Editing & Friends
+## Sprint 1: Phase 1 MVP Core Part 1 — Sync Resolution, Data Integrity, Editing & Friends *(Code & CI Done; `QA-109` Physical E2E Pending)*
 
 ### `ARCH-101` — Fixed-ID `drive.file` Multi-User Sync, SQLite v1->v2 Foundation, Cursors, Pagination & Sync Mutex
 - **Phase / Sprint:** Phase 1 / Sprint 1
@@ -189,7 +189,7 @@
 
 ---
 
-## Sprint 2: Phase 1 MVP Completion — Search, Settings, Group Editing & MVP Gate
+## Sprint 2: Phase 1 MVP Completion — Search, Settings, Group Editing & MVP Gate *(Completed — CI Verified `d01b563`)*
 
 ### `CORE-201` — Settings Persistence (`app_settings`) & Riverpod `settingsProvider`
 - **Phase / Sprint:** Phase 1 / Sprint 2

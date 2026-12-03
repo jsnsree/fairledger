@@ -1,9 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:fairledger/data/fx_rate_service.dart';
 import 'package:fairledger/data/google_drive_sync_repository.dart';
 import 'package:fairledger/data/local_database.dart';
+import 'package:fairledger/data/receipt_ocr_service.dart';
+import 'package:fairledger/data/receipt_service.dart';
 import 'package:fairledger/data/sync_repository.dart';
 import 'package:fairledger/domain/hlc.dart';
 import 'package:fairledger/domain/models.dart';
@@ -14,6 +18,8 @@ import 'package:fairledger/ui/add_expense_sheet.dart';
 import 'package:fairledger/ui/expense_detail_sheet.dart';
 import 'package:fairledger/ui/group_detail_screen.dart';
 import 'package:fairledger/ui/home_shell.dart';
+import 'package:fairledger/ui/ocr_review_sheet.dart';
+import 'package:fairledger/ui/receipt_viewer_screen.dart';
 import 'package:fairledger/ui/settle_up_sheet.dart';
 import 'package:fairledger/ui/settings_screen.dart';
 import 'package:fairledger/ui/theme.dart';
@@ -21,6 +27,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 class _FakeRemoteFile {
@@ -51,6 +60,7 @@ class _FakeWidgetSyncRepository implements SyncRepository {
   final Map<String, String> folderByGroupId = {};
   final Map<String, ExpenseGroup> groupMetadataByFolder = {};
   final Map<String, Map<String, _FakeRemoteFile>> filesByFolder = {};
+  final Map<String, Uint8List> receiptBytesByFileId = {};
 
   String _nextRev() => 'rev-${++_revSeq}';
 
@@ -214,8 +224,22 @@ class _FakeWidgetSyncRepository implements SyncRepository {
     required String remoteContainerId,
     required String receiptId,
     required Uint8List jpegBytes,
-  }) async =>
-      'receipt-$receiptId';
+  }) async {
+    final fileId = 'receipt-$receiptId';
+    receiptBytesByFileId[fileId] = Uint8List.fromList(jpegBytes);
+    return fileId;
+  }
+
+  @override
+  Future<Uint8List> downloadReceipt({
+    required String remoteFileId,
+  }) async {
+    final bytes = receiptBytesByFileId[remoteFileId];
+    if (bytes == null) {
+      throw StateError('Receipt not found: $remoteFileId');
+    }
+    return Uint8List.fromList(bytes);
+  }
 }
 
 class _FakeTransaction implements Transaction {
@@ -234,6 +258,8 @@ class _InMemoryLocalDatabase extends LocalDatabase {
   final Set<String> _appliedOps = {};
   final Map<(String, String), SyncCursorRecord> _cursors = {};
   final Map<String, String> _settings = {};
+  final Map<(String, String, String), FxRateRecord> _fxRates = {};
+  final Map<String, ReceiptUploadRecord> _receiptUploads = {};
 
   @override
   Future<T> runInTransaction<T>(
@@ -454,6 +480,147 @@ class _InMemoryLocalDatabase extends LocalDatabase {
   }) async {
     _settings.remove(key);
   }
+
+  @override
+  Future<void> upsertFxRate(
+    FxRateRecord rate, {
+    bool overwriteExisting = true,
+    DatabaseExecutor? executor,
+  }) async {
+    final key = (
+      rate.baseCurrency.trim().toUpperCase(),
+      rate.quoteCurrency.trim().toUpperCase(),
+      rate.rateDate.trim(),
+    );
+    if (!overwriteExisting && _fxRates.containsKey(key)) return;
+    _fxRates[key] = FxRateRecord(
+      baseCurrency: key.$1,
+      quoteCurrency: key.$2,
+      rateDate: key.$3,
+      rateMicros: rate.rateMicros,
+      source: rate.source,
+      fetchedAtMillis: rate.fetchedAtMillis,
+    );
+  }
+
+  @override
+  Future<void> upsertFxRates(
+    List<FxRateRecord> rates, {
+    bool overwriteExisting = true,
+    DatabaseExecutor? executor,
+  }) async {
+    for (final rate in rates) {
+      await upsertFxRate(
+        rate,
+        overwriteExisting: overwriteExisting,
+        executor: executor,
+      );
+    }
+  }
+
+  @override
+  Future<FxRateRecord?> getFxRate(
+    String baseCurrency,
+    String quoteCurrency,
+    String rateDate, {
+    DatabaseExecutor? executor,
+  }) async {
+    return _fxRates[(
+      baseCurrency.trim().toUpperCase(),
+      quoteCurrency.trim().toUpperCase(),
+      rateDate.trim(),
+    )];
+  }
+
+  @override
+  Future<FxRateRecord?> getLatestFxRate(
+    String baseCurrency,
+    String quoteCurrency, {
+    DatabaseExecutor? executor,
+  }) async {
+    final base = baseCurrency.trim().toUpperCase();
+    final quote = quoteCurrency.trim().toUpperCase();
+    final matches = _fxRates.values
+        .where((r) => r.baseCurrency == base && r.quoteCurrency == quote)
+        .toList()
+      ..sort((a, b) {
+        final dateCmp = b.rateDate.compareTo(a.rateDate);
+        if (dateCmp != 0) return dateCmp;
+        return b.fetchedAtMillis.compareTo(a.fetchedAtMillis);
+      });
+    return matches.isEmpty ? null : matches.first;
+  }
+
+  @override
+  Future<void> enqueueReceiptUpload(
+    ReceiptUploadRecord record, {
+    DatabaseExecutor? executor,
+  }) async {
+    _receiptUploads[record.receiptId] = record;
+  }
+
+  @override
+  Future<List<ReceiptUploadRecord>> getPendingReceiptUploads({
+    String? groupId,
+    DatabaseExecutor? executor,
+  }) async {
+    final list = _receiptUploads.values
+        .where(
+          (r) =>
+              r.status == 'pending' &&
+              (groupId == null || r.groupId == groupId),
+        )
+        .toList()
+      ..sort((a, b) => a.createdAtMillis.compareTo(b.createdAtMillis));
+    return list;
+  }
+
+  @override
+  Future<void> markReceiptUploaded({
+    required String receiptId,
+    required String driveFileId,
+    DatabaseExecutor? executor,
+  }) async {
+    final existing = _receiptUploads[receiptId];
+    if (existing == null) return;
+    _receiptUploads[receiptId] = ReceiptUploadRecord(
+      receiptId: existing.receiptId,
+      expenseId: existing.expenseId,
+      groupId: existing.groupId,
+      localPath: existing.localPath,
+      status: 'uploaded',
+      retryCount: existing.retryCount,
+      driveFileId: driveFileId,
+      createdAtMillis: existing.createdAtMillis,
+    );
+  }
+
+  @override
+  Future<void> markReceiptUploadFailed({
+    required String receiptId,
+    required int retryCount,
+    DatabaseExecutor? executor,
+  }) async {
+    final existing = _receiptUploads[receiptId];
+    if (existing == null) return;
+    _receiptUploads[receiptId] = ReceiptUploadRecord(
+      receiptId: existing.receiptId,
+      expenseId: existing.expenseId,
+      groupId: existing.groupId,
+      localPath: existing.localPath,
+      status: 'failed',
+      retryCount: retryCount,
+      driveFileId: existing.driveFileId,
+      createdAtMillis: existing.createdAtMillis,
+    );
+  }
+
+  @override
+  Future<ReceiptUploadRecord?> getReceiptUploadRecord(
+    String receiptId, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _receiptUploads[receiptId];
 
   @override
   Future<HlcTimestamp?> getMaxHlcTimestamp({DatabaseExecutor? executor}) async {
@@ -2131,6 +2298,477 @@ void main() {
           until: () => container.read(ledgerProvider).currentUser == null,
         );
         expect(container.read(ledgerProvider).currentUser, isNull);
+      },
+    );
+  });
+
+  group('Sprint 3 Pro Part 1 regression: Multi-currency FX, Receipts, OCR & Viewer', () {
+    final valid1x1JpegBytes = Uint8List.fromList(const [
+      255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 1, 0, 96, 0, 96, 0,
+      0, 255, 219, 0, 67, 0, 8, 6, 6, 7, 6, 5, 8, 7, 7, 7, 9, 9, 8, 10, 12, 20,
+      13, 12, 11, 11, 12, 25, 18, 19, 15, 20, 29, 26, 31, 30, 29, 26, 28, 28,
+      32, 36, 46, 39, 32, 34, 44, 35, 28, 28, 40, 55, 41, 44, 48, 49, 52, 52,
+      52, 31, 39, 57, 61, 56, 50, 60, 46, 51, 52, 50, 255, 219, 0, 67, 1, 9, 9,
+      9, 12, 11, 12, 24, 13, 13, 24, 50, 33, 28, 33, 50, 50, 50, 50, 50, 50, 50,
+      50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50,
+      50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50,
+      50, 50, 50, 50, 50, 50, 50, 255, 192, 0, 17, 8, 0, 1, 0, 1, 3, 1, 34, 0,
+      2, 17, 1, 3, 17, 1, 255, 196, 0, 31, 0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0,
+      0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255, 196, 0, 181,
+      16, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125, 1, 2, 3, 0, 4, 17,
+      5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8,
+      35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23,
+      24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68,
+      69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102,
+      103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133,
+      134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162,
+      163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184,
+      185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213,
+      214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234,
+      241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 255, 196, 0, 31, 1, 0,
+      3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+      10, 11, 255, 196, 0, 181, 17, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2,
+      119, 0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50,
+      129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98, 114, 209,
+      10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54,
+      55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88,
+      89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119,
+      120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148,
+      149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170,
+      178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199,
+      200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228,
+      229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250,
+      255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0, 247, 250, 40, 162, 128,
+      63, 255, 217,
+    ]);
+
+    Future<void> settleWithIo(
+      WidgetTester tester, {
+      FutureOr<bool> Function()? until,
+    }) async {
+      for (var i = 0; i < 25; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+        if (until == null || await until()) break;
+      }
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets(
+      'Multi-currency & FX snapshot in AddExpenseSheet, GroupDetailScreen toggle, and ExpenseDetailSheet',
+      (tester) async {
+        setLargeViewport(tester);
+
+        const group = ExpenseGroup(
+          id: 'g-s3-fx',
+          name: 'Rome Trip',
+          category: GroupCategory.trip,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) => db.upsertGroupLww(group),
+        );
+
+        final fxService = FxRateService(
+          localDb: harness.localDb,
+          httpClient: MockClient(
+            (_) async => http.Response(
+              jsonEncode({
+                'amount': 1.0,
+                'base': 'EUR',
+                'date': '2026-12-04',
+                'rates': {'USD': 1.085},
+              }),
+              200,
+            ),
+          ),
+          nowProvider: () => DateTime.utc(2026, 12, 4, 12),
+        );
+        addTearDown(fxService.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+              fxRateServiceProvider.overrideWithValue(fxService),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: const GroupDetailScreen(group: group),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(GroupDetailScreen)),
+            );
+            return container.read(ledgerProvider).groups.length == 1;
+          },
+        );
+
+        await tester.tap(find.text('Add Expense'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          _textFieldWithLabel('Description'),
+          'Rome Dinner',
+        );
+        await tester.enterText(
+          _textFieldWithLabel('Amount (USD)'),
+          '20.00',
+        );
+        await tester.pumpAndSettle();
+
+        // Switch currency from USD to EUR -> loads ECB FX snapshot.
+        await tester.tap(find.text('USD').last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('EUR').last);
+
+        await _settleFfi(
+          tester,
+          until: () =>
+              find.text('1 EUR = 1.085 USD (2026-12-04)').evaluate().isNotEmpty,
+        );
+
+        expect(
+          find.text('Exchange Rate Snapshot (Free • ECB)'),
+          findsOneWidget,
+        );
+        expect(find.text(r'Converted summary: $21.70'), findsOneWidget);
+
+        // Override rate manually via "Edit rate".
+        await tester.tap(find.text('Edit rate'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          _textFieldWithLabel('Custom rate (1 EUR in USD)'),
+          '1.25',
+        );
+        await tester.pumpAndSettle();
+        expect(find.text(r'Converted summary: $25.00'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('Save Expense'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Save Expense'));
+
+        await _settleFfi(
+          tester,
+          until: () async {
+            final list = await harness.localDb.getExpenses(groupId: group.id);
+            return list.length == 1;
+          },
+        );
+
+        final saved = (await harness.localDb.getExpenses(groupId: group.id)).single;
+        expect(saved.currency, 'EUR');
+        expect(saved.amountMinor, 2000);
+        expect(saved.fxBaseCurrency, 'EUR');
+        expect(saved.fxQuoteCurrency, 'USD');
+        expect(saved.fxRateMicros, 1250000);
+
+        // GroupDetailScreen renders native EUR balance by default.
+        expect(find.text('Bob → You'), findsOneWidget);
+        expect(find.text('Settle €10.00'), findsOneWidget);
+        expect(find.text('€20.00'), findsOneWidget);
+
+        // Toggling "Convert to USD" converts using the locked 1.25 snapshot.
+        await tester.tap(find.widgetWithText(FilterChip, 'Convert to USD'));
+        await tester.pumpAndSettle();
+        expect(find.text(r'Settle $12.50'), findsOneWidget);
+        expect(find.text('Settle €10.00'), findsNothing);
+
+        // Opening ExpenseDetailSheet displays locked FX snapshot info.
+        await tester.tap(find.text('Rome Dinner'));
+        await tester.pumpAndSettle();
+        expect(find.text(r'Converted: $25.00'), findsOneWidget);
+        expect(find.textContaining('1 EUR = 1.25 USD'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Scan Receipt (On-Device) -> OcrReviewSheet Cancel/Apply, GroupDetailScreen badge, ExpenseDetailSheet & ReceiptViewerScreen',
+      (tester) async {
+        setLargeViewport(tester);
+
+        final tempDir =
+            Directory.systemTemp.createTempSync('fairledger_widget_rcpt_');
+        addTearDown(() {
+          if (tempDir.existsSync()) {
+            tempDir.deleteSync(recursive: true);
+          }
+        });
+
+        final sourceFile = File(p.join(tempDir.path, 'cafe_receipt.jpg'));
+        await tester.runAsync(
+          () => sourceFile.writeAsBytes(valid1x1JpegBytes, flush: true),
+        );
+
+        final receiptService = ReceiptService(
+          cacheDirectory: Directory(p.join(tempDir.path, 'cache')),
+          compressor: (
+            _, {
+            required minWidth,
+            required minHeight,
+            required quality,
+            required autoCorrectionAngle,
+          }) async =>
+              valid1x1JpegBytes,
+        );
+
+        final ocrService = ReceiptOcrService(
+          textExtractor: (_) async => '''
+SUNRISE CAFE
+2026-12-03
+Latte \$5.40
+Avocado Toast \$12.00
+Tax \$1.00
+GRAND TOTAL \$18.40
+VISA ****4321 \$18.40
+''',
+        );
+        addTearDown(ocrService.dispose);
+
+        const group = ExpenseGroup(
+          id: 'g-s3-rcpt',
+          name: 'Brunch Club',
+          category: GroupCategory.friends,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) => db.upsertGroupLww(group),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+              receiptServiceProvider.overrideWithValue(receiptService),
+              receiptOcrServiceProvider.overrideWithValue(ocrService),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: Builder(
+                builder: (context) => Scaffold(
+                  body: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ElevatedButton(
+                          onPressed: () {
+                            showModalBottomSheet<void>(
+                              context: context,
+                              isScrollControlled: true,
+                              builder: (_) => AddExpenseSheet(
+                                group: group,
+                                pickImagePath: (_) async => sourceFile.path,
+                              ),
+                            );
+                          },
+                          child: const Text('Open Add Sheet'),
+                        ),
+                        ElevatedButton(
+                          onPressed: () {
+                            Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    const GroupDetailScreen(group: group),
+                              ),
+                            );
+                          },
+                          child: const Text('Open Group'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.text('Open Add Sheet')),
+            );
+            return container.read(ledgerProvider).groups.length == 1;
+          },
+        );
+
+        await tester.tap(find.text('Open Add Sheet'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          _textFieldWithLabel('Description'),
+          'Existing Title',
+        );
+        await tester.enterText(_textFieldWithLabel('Amount (USD)'), '9.99');
+        await tester.pumpAndSettle();
+
+        // Scan Receipt (On-Device) -> Photo Library -> OcrReviewSheet Cancel preserves fields.
+        await tester.ensureVisible(find.text('Scan Receipt (On-Device)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Scan Receipt (On-Device)'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Photo Library'));
+        await settleWithIo(
+          tester,
+          until: () => find.byType(OcrReviewSheet).evaluate().isNotEmpty,
+        );
+
+        expect(find.text('Review Scanned Receipt'), findsOneWidget);
+        expect(find.text('No data leaves your phone for OCR.'), findsOneWidget);
+        expect(find.text('SUNRISE CAFE'), findsOneWidget);
+        expect(find.text('18.40'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Existing Title'), findsOneWidget);
+        expect(find.text('9.99'), findsOneWidget);
+        expect(find.text('Receipt Attached'), findsOneWidget);
+
+        // Re-scan attached receipt and tap "Apply to Expense".
+        await tester.ensureVisible(find.text('Scan Receipt (On-Device)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Scan Receipt (On-Device)'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Scan Attached Receipt'));
+        await settleWithIo(
+          tester,
+          until: () => find.byType(OcrReviewSheet).evaluate().isNotEmpty,
+        );
+
+        await tester.ensureVisible(find.text('Apply to Expense'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Apply to Expense'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('SUNRISE CAFE'), findsOneWidget);
+        expect(find.text('18.40'), findsOneWidget);
+        expect(find.text('Receipt Attached'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('Save Expense'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Save Expense'));
+
+        await settleWithIo(
+          tester,
+          until: () async {
+            final list = await harness.localDb.getExpenses(groupId: group.id);
+            return list.length == 1;
+          },
+        );
+
+        final saved = (await harness.localDb.getExpenses(groupId: group.id)).single;
+        expect(saved.title, 'SUNRISE CAFE');
+        expect(saved.amountMinor, 1840);
+        expect(saved.receiptLocalId, isNotNull);
+        expect(saved.receiptDriveFileId, isNull);
+        expect(
+          (await harness.localDb.getPendingReceiptUploads(groupId: group.id))
+              .length,
+          1,
+        );
+
+        // Navigate to GroupDetailScreen -> verify receipt icon, ExpenseDetailSheet & ReceiptViewerScreen.
+        await tester.tap(find.text('Open Group'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('SUNRISE CAFE'), findsOneWidget);
+        expect(find.byIcon(Icons.receipt_long), findsOneWidget);
+
+        await tester.tap(find.text('SUNRISE CAFE'));
+        await settleWithIo(tester);
+
+        expect(
+          find.text('Pending upload — will sync when online'),
+          findsOneWidget,
+        );
+        expect(find.text('View'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('View'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('View'));
+        await settleWithIo(
+          tester,
+          until: () => find.byType(ReceiptViewerScreen).evaluate().isNotEmpty,
+        );
+
+        expect(
+          find.text('Pinch to zoom • Pending Drive upload'),
+          findsOneWidget,
+        );
+        expect(find.byType(InteractiveViewer), findsOneWidget);
+        expect(find.byType(Image), findsOneWidget);
+
+        // Return to GroupDetailScreen, sync receipt to Drive, clear local cache, and verify Drive download path.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(GroupDetailScreen)),
+        );
+        await tester.runAsync(
+          () => container.read(ledgerProvider.notifier).syncNow(),
+        );
+        await settleWithIo(
+          tester,
+          until: () =>
+              container
+                  .read(ledgerProvider)
+                  .expenses
+                  .single
+                  .receiptDriveFileId !=
+              null,
+        );
+
+        await tester.runAsync(
+          () => receiptService.deleteCachedReceipt(saved.receiptLocalId!),
+        );
+
+        await tester.tap(find.text('SUNRISE CAFE'));
+        await settleWithIo(tester);
+
+        expect(find.text('Stored in your Drive'), findsOneWidget);
+        await tester.ensureVisible(find.text('View'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('View'));
+        await settleWithIo(
+          tester,
+          until: () =>
+              find.byType(Image).evaluate().isNotEmpty &&
+              find.byType(ReceiptViewerScreen).evaluate().isNotEmpty,
+        );
+
+        expect(
+          find.text('Pinch to zoom • Stored in your Drive'),
+          findsOneWidget,
+        );
+        expect(find.byType(Image), findsOneWidget);
       },
     );
   });

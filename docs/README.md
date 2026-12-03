@@ -18,10 +18,12 @@
 
 ---
 
-## 2. R4 Team Decision & Environment Status
+## 2. Project Delivery & Environment Status
 
-- **Decision (Conclude Sprint 0 Planning & Technical Confirmation):** Per `ORIGINAL_REQUEST.md` (`R4`), this engagement completes **Sprint 0** (`BA-001`, `BA-002`, `ARCH-001`, `ARCH-002`, `ARCH-003`, verified by `QA-001`), delivering the complete product plan, 22 feature specifications, resolved ADRs (`ADR-001`..`008`), confirmed technical development details, full numbered ticket backlog, and Sprint 1–6 execution plans.
-- **Why Development is Staged for Sprint 1:** `flutter` and `dart` SDKs are not installed on this Windows host, preventing local execution of `flutter create .`, `flutter pub get`, `flutter analyze`, and `flutter test`. Staging **Sprint 1** cleanly lets `senior_developer`, `junior_developer`, and `qa_tester` immediately execute `ARCH-101`..`QA-109` on any Flutter-equipped workstation or CI runner without rework or blocked design decisions.
+- **Sprint 0 (Planning & Architecture):** Completed (`BA-001`, `BA-002`, `ARCH-001`, `ARCH-002`, `ARCH-003`, `QA-001`).
+- **Sprint 1 & Sprint 2 (Phase 1 MVP Core & Completion):** Implemented and verified on GitHub Actions CI (`https://github.com/jsnsree/fairledger`, commit `d01b563`, run `47018401663`: `flutter analyze --no-fatal-infos` 0 errors/0 warnings, `+53: All tests passed!`, `fairledger-debug-apk` built). Only physical 2-account device Drive E2E verification (`QA-109` / Gate 0 in [`QA_DRIVE_E2E_MATRIX.md`](./QA_DRIVE_E2E_MATRIX.md)) remains pending a real device + GCP OAuth setup.
+- **Current Stage (Phase 2 — Sprint 3):** Starting `ARCH-301` -> `CORE-302` / `CORE-303` -> `CORE-304` -> `UI-305` -> `QA-306` (Multi-Currency FX, Receipt Drive Upload & On-Device ML Kit OCR).
+- **CI Execution:** Because `flutter` and `dart` SDKs are not installed on this local Windows workstation, static analysis, automated tests, and Android debug APK smoke builds execute via GitHub Actions (`.github/workflows/ci.yml`).
 
 ---
 
