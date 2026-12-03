@@ -3045,7 +3045,7 @@ VISA ****4321 \$18.40
           await tester.pumpAndSettle();
 
           expect(
-            find.textContaining('Itemized Receipt Applied'),
+            find.text('Itemized Receipt Applied (2 items)'),
             findsOneWidget,
           );
           expect(find.text('39.00'), findsOneWidget);
@@ -3988,6 +3988,10 @@ VISA ****4321 \$18.40
           expect(exportedBackup['app'], 'FairLedger');
 
           // Restore JSON Backup -> preview dialog -> confirm restore -> UI updates.
+          ScaffoldMessenger.of(
+            tester.element(find.byType(SettingsScreen)),
+          ).clearSnackBars();
+          await tester.pumpAndSettle();
           await tester.ensureVisible(find.text('Restore JSON Backup'));
           await tester.pumpAndSettle();
           await tester.tap(find.text('Restore JSON Backup'));
