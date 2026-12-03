@@ -5,13 +5,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
+import '../domain/debt_simplifier.dart';
 import '../domain/models.dart';
 import '../domain/money.dart';
 import '../state/ledger_providers.dart';
+import '../state/settings_provider.dart';
 import 'display_name_helper.dart';
 import 'drive_picker_sheet.dart';
 import 'friend_detail_screen.dart';
 import 'group_detail_screen.dart';
+import 'settings_screen.dart';
 import 'theme.dart';
 
 class HomeShell extends ConsumerStatefulWidget {
@@ -165,6 +168,17 @@ class _HomeShellState extends ConsumerState<HomeShell> {
               ),
               onPressed: () => ref.read(ledgerProvider.notifier).syncNow(),
             ),
+          IconButton(
+            tooltip: 'Settings',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const SettingsScreen(),
+                ),
+              );
+            },
+          ),
         ],
       ),
       body: IndexedStack(
@@ -233,9 +247,13 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   Future<void> _showCreateGroupDialog(BuildContext context) async {
     final nameCtrl = TextEditingController();
     final membersCtrl = TextEditingController();
-    var currency = 'USD';
+    final defaultCurrency = ref.read(settingsProvider).defaultCurrency;
+    var currency = CurrencySpec.supported.containsKey(defaultCurrency)
+        ? defaultCurrency
+        : 'USD';
     var category = GroupCategory.trip;
-    String? errorText;
+    String? nameError;
+    String? membersError;
 
     await showDialog<void>(
       context: context,
@@ -250,15 +268,17 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                   controller: nameCtrl,
                   decoration: InputDecoration(
                     labelText: 'Group Name',
-                    errorText: errorText,
+                    errorText: nameError,
                   ),
                 ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: membersCtrl,
-                  decoration: const InputDecoration(
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: InputDecoration(
                     labelText: 'Other Member Emails (comma separated)',
                     hintText: 'alice@gmail.com, bob@gmail.com',
+                    errorText: membersError,
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -299,22 +319,33 @@ class _HomeShellState extends ConsumerState<HomeShell> {
             FilledButton(
               onPressed: () async {
                 final trimmedName = nameCtrl.text.trim();
-                if (trimmedName.isEmpty) {
-                  setDialogState(() {
-                    errorText = 'Group name cannot be empty';
-                  });
-                  return;
-                }
-                final members = membersCtrl.text
+                final rawTokens = membersCtrl.text
                     .split(',')
                     .map((s) => s.trim().toLowerCase())
                     .where((s) => s.isNotEmpty)
                     .toList();
+                final invalidEmails = rawTokens
+                    .where((e) => !DisplayNameHelper.isValidEmail(e))
+                    .toList();
+
+                if (trimmedName.isEmpty || invalidEmails.isNotEmpty) {
+                  setDialogState(() {
+                    nameError = trimmedName.isEmpty
+                        ? 'Group name cannot be empty'
+                        : null;
+                    membersError = invalidEmails.isNotEmpty
+                        ? 'Invalid email(s): ${invalidEmails.join(', ')}'
+                        : null;
+                  });
+                  return;
+                }
+
+                final uniqueMembers = rawTokens.toSet().toList();
                 await ref.read(ledgerProvider.notifier).createGroup(
                       name: trimmedName,
                       category: category,
                       currency: currency,
-                      memberIds: members,
+                      memberIds: uniqueMembers,
                     );
                 if (ctx.mounted) Navigator.pop(ctx);
               },
@@ -331,6 +362,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   Future<void> _showAddFriendDialog(BuildContext context) async {
     final emailCtrl = TextEditingController();
     final nameCtrl = TextEditingController();
+    final defaultCurrency = ref.read(settingsProvider).defaultCurrency;
     String? errorText;
 
     await showDialog<void>(
@@ -384,6 +416,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                         friendEmail: email,
                         friendDisplayName:
                             displayName.isEmpty ? null : displayName,
+                        currency: defaultCurrency,
                       );
                   if (!ctx.mounted) return;
                   Navigator.of(ctx).pop();
@@ -455,7 +488,7 @@ class _UnmergedOfflineBanner extends ConsumerWidget {
   }
 }
 
-class _GroupsTab extends StatelessWidget {
+class _GroupsTab extends StatefulWidget {
   const _GroupsTab({
     required this.state,
     required this.onJoinGroup,
@@ -465,11 +498,70 @@ class _GroupsTab extends StatelessWidget {
   final VoidCallback onJoinGroup;
 
   @override
+  State<_GroupsTab> createState() => _GroupsTabState();
+}
+
+class _GroupsTabState extends State<_GroupsTab> {
+  final TextEditingController _searchController = TextEditingController();
+  bool _hideSettledGroups = false;
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Map<String, int> _activeUserStandingInGroup(String groupId) {
+    final state = widget.state;
+    final activeNormalized = state.activeUserId.trim().toLowerCase();
+    final groupExpenses = state.expenses
+        .where((e) => e.groupId == groupId && !e.isDeleted)
+        .toList();
+    final groupSettlements = state.settlements
+        .where((s) => s.groupId == groupId && !s.isDeleted)
+        .toList();
+
+    final balances = DebtSimplifier.computeNetBalances(
+      expenses: groupExpenses,
+      settlements: groupSettlements,
+    );
+
+    final result = <String, int>{};
+    final currencies = balances.keys.toList()..sort();
+    for (final currency in currencies) {
+      var net = 0;
+      for (final entry in balances[currency]!.entries) {
+        if (entry.key.trim().toLowerCase() == activeNormalized) {
+          net += entry.value;
+        }
+      }
+      if (net != 0) {
+        result[currency] = net;
+      }
+    }
+    return result;
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final state = widget.state;
     final visibleGroups = state.visibleGroups;
     final myBalances = <String, int>{};
     for (final entry in state.netBalancesByCurrency.entries) {
       myBalances[entry.key] = entry.value[state.activeUserId] ?? 0;
+    }
+
+    final query = _searchController.text.trim().toLowerCase();
+    final groupRows = <({ExpenseGroup group, Map<String, int> standing})>[];
+    for (final g in visibleGroups) {
+      if (query.isNotEmpty && !g.name.toLowerCase().contains(query)) {
+        continue;
+      }
+      final standing = _activeUserStandingInGroup(g.id);
+      if (_hideSettledGroups && standing.isEmpty) {
+        continue;
+      }
+      groupRows.add((group: g, standing: standing));
     }
 
     return ListView(
@@ -507,10 +599,43 @@ class _GroupsTab extends StatelessWidget {
         ),
         const SizedBox(height: 12),
         OutlinedButton.icon(
-          onPressed: onJoinGroup,
+          onPressed: widget.onJoinGroup,
           icon: const Icon(Icons.link),
           label: const Text('Join Shared Group'),
         ),
+        if (visibleGroups.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          TextField(
+            controller: _searchController,
+            onChanged: (_) => setState(() {}),
+            decoration: InputDecoration(
+              labelText: 'Search groups',
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: query.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'Clear search',
+                      icon: const Icon(Icons.clear),
+                      onPressed: () {
+                        _searchController.clear();
+                        setState(() {});
+                      },
+                    ),
+              border: const OutlineInputBorder(),
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FilterChip(
+              label: const Text('Hide settled groups'),
+              selected: _hideSettledGroups,
+              onSelected: (selected) =>
+                  setState(() => _hideSettledGroups = selected),
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
         if (visibleGroups.isEmpty)
           const Card(
@@ -523,21 +648,64 @@ class _GroupsTab extends StatelessWidget {
               ),
             ),
           )
+        else if (groupRows.isEmpty)
+          const Card(
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Center(
+                child: Text('No groups match your search or filter.'),
+              ),
+            ),
+          )
         else
-          for (final g in visibleGroups)
+          for (final row in groupRows)
             Card(
               margin: const EdgeInsets.only(bottom: 10),
               child: ListTile(
                 leading: const CircleAvatar(child: Icon(Icons.folder_shared)),
-                title: Text(g.name),
+                title: Text(row.group.name),
                 subtitle: Text(
-                  '${g.memberIds.length} members • ${g.defaultCurrency}',
+                  '${row.group.memberIds.length} members • ${row.group.defaultCurrency}',
                 ),
-                trailing: const Icon(Icons.chevron_right),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (row.standing.isEmpty)
+                      Text(
+                        'settled up',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      )
+                    else
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          for (final entry in row.standing.entries)
+                            Text(
+                              Money(
+                                minorUnits: entry.value,
+                                currency: entry.key,
+                              ).format(showSign: true),
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .labelMedium
+                                  ?.copyWith(
+                                    color: entry.value >= 0
+                                        ? FairLedgerTheme.positiveColor
+                                        : FairLedgerTheme.negativeColor,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                            ),
+                        ],
+                      ),
+                    const SizedBox(width: 4),
+                    const Icon(Icons.chevron_right),
+                  ],
+                ),
                 onTap: () {
                   Navigator.of(context).push(
                     MaterialPageRoute<void>(
-                      builder: (_) => GroupDetailScreen(group: g),
+                      builder: (_) => GroupDetailScreen(group: row.group),
                     ),
                   );
                 },
@@ -636,14 +804,30 @@ class _ActivityEntry {
   final Settlement? settlement;
 }
 
-class _ActivityTab extends StatelessWidget {
+class _ActivityTab extends StatefulWidget {
   const _ActivityTab({required this.state});
 
   final LedgerState state;
 
   @override
+  State<_ActivityTab> createState() => _ActivityTabState();
+}
+
+class _ActivityTabState extends State<_ActivityTab> {
+  final TextEditingController _searchController = TextEditingController();
+  String _selectedCategory = 'All';
+  DateRangePreset _datePreset = DateRangePreset.all;
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final entries = <_ActivityEntry>[
+    final state = widget.state;
+    final allEntries = <_ActivityEntry>[
       for (final exp in state.expenses)
         _ActivityEntry(
           timestampMillis: exp.expenseDateMillis,
@@ -665,91 +849,239 @@ class _ActivityTab extends StatelessWidget {
         return tsCmp != 0 ? tsCmp : b.hlcTimestamp.compareTo(a.hlcTimestamp);
       });
 
-    if (entries.isEmpty) {
-      return const Center(child: Text('No expense or settlement activity yet.'));
+    if (allEntries.isEmpty) {
+      return const Center(
+        child: Text('No expense or settlement activity yet.'),
+      );
     }
 
     final groupNames = {for (final g in state.groups) g.id: g.name};
+    final expenseCategories = <String>{
+      for (final exp in state.expenses)
+        exp.category.trim().isEmpty ? 'General' : exp.category.trim(),
+    }.toList()
+      ..sort();
+    final filterOptions = [
+      'All',
+      if (state.settlements.isNotEmpty) 'Settlements',
+      ...expenseCategories,
+    ];
+    final effectiveCategory =
+        filterOptions.contains(_selectedCategory) ? _selectedCategory : 'All';
 
-    return ListView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: entries.length,
-      itemBuilder: (context, idx) {
-        final item = entries[idx];
-        final groupName = groupNames[item.groupId] ?? 'Group';
-        final dateText = DateFormat.yMMMd().format(
-          DateTime.fromMillisecondsSinceEpoch(item.timestampMillis).toLocal(),
-        );
+    final query = _searchController.text.trim().toLowerCase();
+    final filtered = allEntries.where((item) {
+      if (!DateFilterHelper.matchesPreset(item.timestampMillis, _datePreset)) {
+        return false;
+      }
 
-        if (item.expense != null) {
-          final exp = item.expense!;
-          final updater = DisplayNameHelper.resolveFromState(
-            exp.updatedBy,
-            state,
-          );
-          final categoryText =
-              exp.category.trim().isEmpty ? 'General' : exp.category.trim();
-
-          return Card(
-            margin: const EdgeInsets.only(bottom: 8),
-            child: ListTile(
-              leading: CircleAvatar(
-                child: Icon(
-                  exp.isDeleted
-                      ? Icons.delete_outline
-                      : Icons.receipt_long_outlined,
-                ),
-              ),
-              title: Text(
-                exp.isDeleted ? '${exp.title} (Deleted)' : exp.title,
-                style: exp.isDeleted
-                    ? const TextStyle(decoration: TextDecoration.lineThrough)
-                    : null,
-              ),
-              subtitle: Text(
-                '$groupName • $categoryText • $dateText • Updated by $updater',
-              ),
-              trailing: Text(
-                Money(minorUnits: exp.amountMinor, currency: exp.currency)
-                    .format(),
-              ),
-            ),
-          );
+      final groupName = groupNames[item.groupId] ?? 'Group';
+      if (item.expense != null) {
+        final exp = item.expense!;
+        final expCat =
+            exp.category.trim().isEmpty ? 'General' : exp.category.trim();
+        if (effectiveCategory == 'Settlements') return false;
+        if (effectiveCategory != 'All' && expCat != effectiveCategory) {
+          return false;
         }
+        if (query.isNotEmpty) {
+          final inTitle = exp.title.toLowerCase().contains(query);
+          final inNotes = exp.notes?.toLowerCase().contains(query) ?? false;
+          final inGroup = groupName.toLowerCase().contains(query);
+          if (!inTitle && !inNotes && !inGroup) return false;
+        }
+        return true;
+      }
 
-        final s = item.settlement!;
+      final s = item.settlement!;
+      if (effectiveCategory != 'All' && effectiveCategory != 'Settlements') {
+        return false;
+      }
+      if (query.isNotEmpty) {
         final fromName =
             DisplayNameHelper.resolveFromState(s.fromUserId, state);
         final toName = DisplayNameHelper.resolveFromState(s.toUserId, state);
-        final updater = DisplayNameHelper.resolveFromState(s.updatedBy, state);
+        final inCounterparties =
+            '$fromName paid $toName'.toLowerCase().contains(query);
+        final inMethod = s.method.toLowerCase().contains(query);
+        final inNote = s.note?.toLowerCase().contains(query) ?? false;
+        final inGroup = groupName.toLowerCase().contains(query);
+        if (!inCounterparties && !inMethod && !inNote && !inGroup) {
+          return false;
+        }
+      }
+      return true;
+    }).toList();
 
-        return Card(
-          margin: const EdgeInsets.only(bottom: 8),
-          child: ListTile(
-            leading: CircleAvatar(
-              child: Icon(
-                s.isDeleted
-                    ? Icons.delete_outline
-                    : Icons.handshake_outlined,
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: Column(
+            children: [
+              TextField(
+                controller: _searchController,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  labelText: 'Search activity',
+                  hintText: 'Title, notes, or group',
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: query.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'Clear search',
+                          icon: const Icon(Icons.clear),
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() {});
+                          },
+                        ),
+                  border: const OutlineInputBorder(),
+                  isDense: true,
+                ),
               ),
-            ),
-            title: Text(
-              s.isDeleted
-                  ? '$fromName paid $toName (Deleted)'
-                  : '$fromName paid $toName',
-              style: s.isDeleted
-                  ? const TextStyle(decoration: TextDecoration.lineThrough)
-                  : null,
-            ),
-            subtitle: Text(
-              '$groupName • Settlement (${s.method}) • $dateText • Updated by $updater',
-            ),
-            trailing: Text(
-              Money(minorUnits: s.amountMinor, currency: s.currency).format(),
-            ),
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final preset in DateRangePreset.values)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ChoiceChip(
+                          label: Text(DateFilterHelper.label(preset)),
+                          selected: _datePreset == preset,
+                          onSelected: (_) =>
+                              setState(() => _datePreset = preset),
+                        ),
+                      ),
+                    if (filterOptions.length > 1) ...[
+                      const SizedBox(width: 6),
+                      for (final cat in filterOptions)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: FilterChip(
+                            label: Text(cat),
+                            selected: effectiveCategory == cat,
+                            onSelected: (_) =>
+                                setState(() => _selectedCategory = cat),
+                          ),
+                        ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
           ),
-        );
-      },
+        ),
+        Expanded(
+          child: filtered.isEmpty
+              ? const Center(
+                  child: Text('No activity matches your search or filter.'),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                  itemCount: filtered.length,
+                  itemBuilder: (context, idx) {
+                    final item = filtered[idx];
+                    final groupName = groupNames[item.groupId] ?? 'Group';
+                    final dateText = DateFormat.yMMMd().format(
+                      DateTime.fromMillisecondsSinceEpoch(item.timestampMillis)
+                          .toLocal(),
+                    );
+
+                    if (item.expense != null) {
+                      final exp = item.expense!;
+                      final updater = DisplayNameHelper.resolveFromState(
+                        exp.updatedBy,
+                        state,
+                      );
+                      final categoryText = exp.category.trim().isEmpty
+                          ? 'General'
+                          : exp.category.trim();
+
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        child: ListTile(
+                          leading: CircleAvatar(
+                            child: Icon(
+                              exp.isDeleted
+                                  ? Icons.delete_outline
+                                  : Icons.receipt_long_outlined,
+                            ),
+                          ),
+                          title: Text(
+                            exp.isDeleted
+                                ? '${exp.title} (Deleted)'
+                                : exp.title,
+                            style: exp.isDeleted
+                                ? const TextStyle(
+                                    decoration: TextDecoration.lineThrough,
+                                  )
+                                : null,
+                          ),
+                          subtitle: Text(
+                            '$groupName • $categoryText • $dateText • Updated by $updater',
+                          ),
+                          trailing: Text(
+                            Money(
+                              minorUnits: exp.amountMinor,
+                              currency: exp.currency,
+                            ).format(),
+                          ),
+                        ),
+                      );
+                    }
+
+                    final s = item.settlement!;
+                    final fromName = DisplayNameHelper.resolveFromState(
+                      s.fromUserId,
+                      state,
+                    );
+                    final toName = DisplayNameHelper.resolveFromState(
+                      s.toUserId,
+                      state,
+                    );
+                    final updater = DisplayNameHelper.resolveFromState(
+                      s.updatedBy,
+                      state,
+                    );
+
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      child: ListTile(
+                        leading: CircleAvatar(
+                          child: Icon(
+                            s.isDeleted
+                                ? Icons.delete_outline
+                                : Icons.handshake_outlined,
+                          ),
+                        ),
+                        title: Text(
+                          s.isDeleted
+                              ? '$fromName paid $toName (Deleted)'
+                              : '$fromName paid $toName',
+                          style: s.isDeleted
+                              ? const TextStyle(
+                                  decoration: TextDecoration.lineThrough,
+                                )
+                              : null,
+                        ),
+                        subtitle: Text(
+                          '$groupName • Settlement (${s.method}) • $dateText • Updated by $updater',
+                        ),
+                        trailing: Text(
+                          Money(
+                            minorUnits: s.amountMinor,
+                            currency: s.currency,
+                          ).format(),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 }
@@ -820,7 +1152,7 @@ class _CloudTab extends ConsumerWidget {
                       ),
                       OutlinedButton(
                         onPressed: () =>
-                            ref.read(ledgerProvider.notifier).signOut(),
+                            confirmSignOutWithOutboxGuard(context, ref, state),
                         child: const Text('Sign Out'),
                       ),
                     ],
@@ -828,14 +1160,17 @@ class _CloudTab extends ConsumerWidget {
                 ],
                 const SizedBox(height: 12),
                 Text(
-                  'Pending offline changes: ${state.pendingOutboxCount}',
+                  state.pendingOutboxCount == 0
+                      ? 'All changes backed up (0 pending uploads)'
+                      : '${state.pendingOutboxCount} pending change(s) waiting to upload',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 if (report != null) ...[
                   const SizedBox(height: 4),
                   Text(
-                    'Last synced ${DateFormat.yMMMd().add_jm().format(DateTime.fromMillisecondsSinceEpoch(report.syncedAtMillis).toLocal())} '
-                    '(↑ ${report.uploadedOps} uploaded, ↓ ${report.downloadedOps} downloaded)',
+                    'Last synced ${DateFilterHelper.formatRelativeTime(report.syncedAtMillis)} '
+                    '(${DateFormat.yMMMd().add_jm().format(DateTime.fromMillisecondsSinceEpoch(report.syncedAtMillis).toLocal())}) • '
+                    '↑ ${report.uploadedOps} uploaded, ↓ ${report.downloadedOps} downloaded',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ],

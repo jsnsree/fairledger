@@ -7,8 +7,10 @@ import 'package:fairledger/data/google_drive_sync_repository.dart';
 import 'package:fairledger/data/ledger_coordinator.dart';
 import 'package:fairledger/data/local_database.dart';
 import 'package:fairledger/data/sync_repository.dart';
+import 'package:fairledger/domain/debt_simplifier.dart';
 import 'package:fairledger/domain/hlc.dart';
 import 'package:fairledger/domain/models.dart';
+import 'package:fairledger/domain/split_calculator.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -1130,5 +1132,126 @@ void main() {
         expect(await localDb.hasAppliedOp(op.opId), isFalse);
       }
     });
+  });
+
+  group('Phase 1 MVP offline airplane-mode soak', () {
+    test(
+      'creates >25 groups (26) and >60 expenses (65) offline without limits, conserves balances, and migrates + syncs cleanly',
+      () async {
+        fakeSync.setUser(null);
+
+        const currencies = ['USD', 'EUR', 'GBP', 'INR', 'JPY'];
+        final createdGroups = <ExpenseGroup>[];
+
+        for (var g = 0; g < 26; g++) {
+          final group = await coordinator.createGroup(
+            name: 'Soak Group ${g + 1}',
+            category: GroupCategory.values[g % GroupCategory.values.length],
+            currency: currencies[g % currencies.length],
+            creatorId: LocalDatabase.localFallbackUserId,
+            memberIds: const ['bob@example.com', 'charlie@example.com'],
+          );
+          expect(group.driveFolderId, isNull);
+          createdGroups.add(group);
+        }
+
+        for (var i = 0; i < 65; i++) {
+          final targetGroup = createdGroups[i % createdGroups.length];
+          final amountMinor = 1000 + (i * 37);
+          final splits = SplitCalculator.splitEqual(
+            totalMinor: amountMinor,
+            participantIds: const [
+              LocalDatabase.localFallbackUserId,
+              'bob@example.com',
+              'charlie@example.com',
+            ],
+          );
+
+          await coordinator.recordExpense(
+            groupId: targetGroup.id,
+            title: 'Offline Expense ${i + 1}',
+            amountMinor: amountMinor,
+            currency: targetGroup.defaultCurrency,
+            category: 'General',
+            splitMode: SplitMode.equal,
+            payers: [
+              ExpensePayer(
+                userId: LocalDatabase.localFallbackUserId,
+                paidMinor: amountMinor,
+              ),
+            ],
+            splits: splits,
+            authorId: LocalDatabase.localFallbackUserId,
+          );
+        }
+
+        final storedGroups = await localDb.getGroups();
+        final storedExpenses = await localDb.getExpenses();
+        final pendingOutbox = await localDb.getPendingOutbox();
+
+        expect(storedGroups.length, 26);
+        expect(storedExpenses.length, 65);
+        expect(pendingOutbox.length, 91); // 26 groups + 65 expenses
+
+        // Balance conservation across all currencies.
+        final preNetBalances = DebtSimplifier.computeNetBalances(
+          expenses: storedExpenses,
+          settlements: const [],
+        );
+        expect(preNetBalances.keys.toSet(), currencies.toSet());
+        for (final entry in preNetBalances.entries) {
+          final zeroSum = entry.value.values.fold<int>(0, (sum, v) => sum + v);
+          expect(
+            zeroSum,
+            0,
+            reason: 'Net balance sum must be 0 for ${entry.key}',
+          );
+        }
+
+        // Sign in without migrating first: 'local_me' isolation blocks upload.
+        fakeSync.setUser(alice);
+        final deferredReport = await coordinator.syncAll();
+        expect(deferredReport.uploadedOps, 0);
+        expect((await localDb.getPendingOutbox()).length, 91);
+        expect(fakeSync.ensuredGroupIds, isEmpty);
+
+        // Migrate 'local_me' -> alice, then sync all 91 ops cleanly.
+        await coordinator.migrateLocalIdentity(alice);
+        expect((await localDb.countLocalMeRecords()).hasAny, isFalse);
+
+        final syncReport = await coordinator.syncAll();
+        expect(syncReport.uploadedOps, 91);
+        expect(await localDb.getPendingOutbox(), isEmpty);
+        expect(fakeSync.ensuredGroupIds.length, 26);
+
+        final postGroups = await localDb.getGroups();
+        final postExpenses = await localDb.getExpenses();
+        expect(postGroups.length, 26);
+        expect(postExpenses.length, 65);
+        expect(
+          postGroups.every((g) => g.driveFolderId != null && g.driveFolderId!.isNotEmpty),
+          isTrue,
+        );
+
+        final postNetBalances = DebtSimplifier.computeNetBalances(
+          expenses: postExpenses,
+          settlements: const [],
+        );
+        for (final currency in currencies) {
+          expect(
+            postNetBalances[currency]![alice.id],
+            preNetBalances[currency]![LocalDatabase.localFallbackUserId],
+          );
+          expect(
+            postNetBalances[currency]!['bob@example.com'],
+            preNetBalances[currency]!['bob@example.com'],
+          );
+          expect(
+            postNetBalances[currency]!['charlie@example.com'],
+            preNetBalances[currency]!['charlie@example.com'],
+          );
+        }
+      },
+    );
   });
 }

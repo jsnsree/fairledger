@@ -1,0 +1,364 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../domain/money.dart';
+import '../state/ledger_providers.dart';
+import '../state/settings_provider.dart';
+
+/// Confirms sign-out with an explicit warning dialog whenever local changes
+/// remain queued in `sync_outbox`.
+Future<void> confirmSignOutWithOutboxGuard(
+  BuildContext context,
+  WidgetRef ref,
+  LedgerState state,
+) async {
+  if (state.pendingOutboxCount > 0) {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Unsynced Changes'),
+        content: Text(
+          'You have ${state.pendingOutboxCount} unsynced local change(s) '
+          'waiting to upload to Google Drive. Sign out anyway?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Sign Out'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+  }
+
+  await ref.read(ledgerProvider.notifier).signOut();
+  if (context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Signed out')),
+    );
+  }
+}
+
+/// Application settings screen for profile display name, default currency,
+/// theme mode, deferred offline migration, and privacy/zero-limit charter.
+class SettingsScreen extends ConsumerStatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+  final TextEditingController _nameController = TextEditingController();
+  bool _nameEdited = false;
+  bool _savingName = false;
+  String? _nameError;
+
+  @override
+  void initState() {
+    super.initState();
+    final settings = ref.read(settingsProvider);
+    final ledger = ref.read(ledgerProvider);
+    final initialName = settings.displayName.isNotEmpty
+        ? settings.displayName
+        : (ledger.currentUser?.displayName ?? '');
+    _nameController.text = initialName;
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveDisplayName() async {
+    final trimmed = _nameController.text.trim();
+    if (trimmed.isEmpty) {
+      setState(() => _nameError = 'Display name cannot be empty');
+      return;
+    }
+
+    setState(() {
+      _nameError = null;
+      _savingName = true;
+    });
+
+    try {
+      final ledger = ref.read(ledgerProvider);
+      await ref.read(settingsProvider.notifier).setDisplayName(
+            trimmed,
+            activeUserId: ledger.activeUserId,
+            email: ledger.currentUser?.email,
+            avatarUrl: ledger.currentUser?.avatarUrl,
+          );
+      await ref.read(ledgerProvider.notifier).refresh();
+      if (mounted) {
+        setState(() => _savingName = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Display name saved')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _savingName = false;
+          _nameError = e is FormatException ? e.message : e.toString();
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<SettingsState>(settingsProvider, (prev, next) {
+      if (!_nameEdited &&
+          _nameController.text.isEmpty &&
+          next.displayName.isNotEmpty) {
+        _nameController.text = next.displayName;
+      }
+    });
+
+    final settings = ref.watch(settingsProvider);
+    final ledger = ref.watch(ledgerProvider);
+    final selectedCurrency =
+        CurrencySpec.supported.containsKey(settings.defaultCurrency)
+            ? settings.defaultCurrency
+            : 'USD';
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Settings'),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Profile',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _nameController,
+                    onChanged: (_) {
+                      _nameEdited = true;
+                      if (_nameError != null) {
+                        setState(() => _nameError = null);
+                      }
+                    },
+                    decoration: InputDecoration(
+                      labelText: 'Display Name',
+                      hintText: 'How friends see your name',
+                      border: const OutlineInputBorder(),
+                      errorText: _nameError,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: _savingName ? null : _saveDisplayName,
+                    icon: const Icon(Icons.check),
+                    label: Text(_savingName ? 'Saving...' : 'Save Name'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Preferences',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    value: selectedCurrency,
+                    decoration: const InputDecoration(
+                      labelText: 'Default Currency',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: CurrencySpec.supported.values
+                        .map(
+                          (spec) => DropdownMenuItem(
+                            value: spec.code,
+                            child: Text('${spec.code} (${spec.symbol})'),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) async {
+                      if (v == null) return;
+                      await ref
+                          .read(settingsProvider.notifier)
+                          .setDefaultCurrency(
+                            v,
+                            activeUserId: ledger.activeUserId,
+                          );
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('Default currency set to $v'),
+                          ),
+                        );
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Theme',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<ThemeMode>(
+                    segments: const [
+                      ButtonSegment(
+                        value: ThemeMode.system,
+                        icon: Icon(Icons.brightness_auto),
+                        label: Text('System'),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.light,
+                        icon: Icon(Icons.light_mode_outlined),
+                        label: Text('Light'),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.dark,
+                        icon: Icon(Icons.dark_mode_outlined),
+                        label: Text('Dark'),
+                      ),
+                    ],
+                    selected: {settings.themeMode},
+                    onSelectionChanged: (sel) {
+                      ref
+                          .read(settingsProvider.notifier)
+                          .setThemeMode(sel.first);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (ledger.hasUnmergedLocalData) ...[
+            const SizedBox(height: 12),
+            Card(
+              color: Theme.of(context).colorScheme.tertiaryContainer,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Unmerged Offline Records',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onTertiaryContainer,
+                          ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '${ledger.unmergedLocalCounts.groupCount} groups, '
+                      '${ledger.unmergedLocalCounts.expenseCount} expenses, '
+                      '${ledger.unmergedLocalCounts.settlementCount} settlements '
+                      'created offline have not been merged into ${ledger.currentUser?.email ?? 'your account'}.',
+                      style: TextStyle(
+                        color: Theme.of(context)
+                            .colorScheme
+                            .onTertiaryContainer,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.tonalIcon(
+                      onPressed: () => ref
+                          .read(ledgerProvider.notifier)
+                          .confirmLocalMigration(),
+                      icon: const Icon(Icons.merge_type),
+                      label: const Text('Merge Now'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          if (ledger.currentUser != null) ...[
+            const SizedBox(height: 12),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Google Account',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 8),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const CircleAvatar(child: Icon(Icons.person)),
+                      title: Text(ledger.currentUser!.displayName),
+                      subtitle: Text(
+                        '${ledger.currentUser!.email} • ${ledger.pendingOutboxCount} pending upload(s)',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: () =>
+                          confirmSignOutWithOutboxGuard(context, ref, ledger),
+                      icon: const Icon(Icons.logout),
+                      label: const Text('Sign Out'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.verified_user_outlined),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Privacy & Zero-Limit Promise',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'FairLedger v0.1.0+1\n\n'
+                    'Your ledgers, receipts, and balances stay on your device in local SQLite and sync directly to your own Google Drive using least-privilege drive.file access. '
+                    'There are no central developer servers, no ads, no tracking, and zero daily expense or group limits — 100% free forever.',
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

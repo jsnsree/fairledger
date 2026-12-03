@@ -7,12 +7,15 @@ import 'package:fairledger/data/local_database.dart';
 import 'package:fairledger/data/sync_repository.dart';
 import 'package:fairledger/domain/hlc.dart';
 import 'package:fairledger/domain/models.dart';
+import 'package:fairledger/main.dart';
 import 'package:fairledger/state/ledger_providers.dart';
+import 'package:fairledger/state/settings_provider.dart';
 import 'package:fairledger/ui/add_expense_sheet.dart';
 import 'package:fairledger/ui/expense_detail_sheet.dart';
 import 'package:fairledger/ui/group_detail_screen.dart';
 import 'package:fairledger/ui/home_shell.dart';
 import 'package:fairledger/ui/settle_up_sheet.dart';
+import 'package:fairledger/ui/settings_screen.dart';
 import 'package:fairledger/ui/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1380,6 +1383,727 @@ void main() {
         expect(saved.single.toUserId, 'bob@example.com');
         expect(saved.single.amountMinor, 1250);
         expect(saved.single.note, 'Paid via cash');
+      },
+    );
+  });
+
+  group('Sprint 2 MVP regression: Search, Filters, Group Settings & SettingsScreen', () {
+    testWidgets(
+      '_GroupsTab renders per-group balance badges, filters by search & Hide settled groups, and validates Create Group emails',
+      (tester) async {
+        setLargeViewport(tester);
+
+        const g1 = ExpenseGroup(
+          id: 'g-s2-1',
+          name: 'Alpine Trip',
+          category: GroupCategory.trip,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 3000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+        );
+        const g2 = ExpenseGroup(
+          id: 'g-s2-2',
+          name: 'City Rent',
+          category: GroupCategory.home,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 2000,
+          hlcTimestamp: '0001733097600000-0002-alice@example.com',
+        );
+        const g3 = ExpenseGroup(
+          id: 'g-s2-3',
+          name: 'Settled Club',
+          category: GroupCategory.other,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0003-alice@example.com',
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) async {
+            await db.upsertGroupLww(g1);
+            await db.upsertGroupLww(g2);
+            await db.upsertGroupLww(g3);
+            await db.upsertExpenseLww(
+              const Expense(
+                id: 'e-s2-1',
+                groupId: 'g-s2-1',
+                title: 'Ski Pass',
+                amountMinor: 2000,
+                currency: 'USD',
+                category: 'Travel',
+                expenseDateMillis: 1733097600000,
+                splitMode: SplitMode.equal,
+                payers: [ExpensePayer(userId: 'alice@example.com', paidMinor: 2000)],
+                splits: [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 1000),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 1000),
+                ],
+                updatedBy: 'alice@example.com',
+                hlcTimestamp: '0001733097600000-0004-alice@example.com',
+              ),
+            );
+            await db.upsertExpenseLww(
+              const Expense(
+                id: 'e-s2-2',
+                groupId: 'g-s2-2',
+                title: 'Utilities',
+                amountMinor: 3000,
+                currency: 'USD',
+                category: 'Utilities',
+                expenseDateMillis: 1733097601000,
+                splitMode: SplitMode.equal,
+                payers: [ExpensePayer(userId: 'bob@example.com', paidMinor: 3000)],
+                splits: [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 1500),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 1500),
+                ],
+                updatedBy: 'bob@example.com',
+                hlcTimestamp: '0001733097600000-0005-bob@example.com',
+              ),
+            );
+          },
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: const HomeShell(),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(HomeShell)),
+            );
+            return container.read(ledgerProvider).groups.length == 3;
+          },
+        );
+
+        // Per-group standing badges render accurately.
+        expect(find.text(r'+$10.00'), findsOneWidget);
+        expect(find.text(r'-$15.00'), findsOneWidget);
+        expect(find.text('settled up'), findsOneWidget);
+
+        // Hide settled groups toggle hides Settled Club only.
+        await tester.tap(find.widgetWithText(FilterChip, 'Hide settled groups'));
+        await tester.pumpAndSettle();
+        expect(find.text('Settled Club'), findsNothing);
+        expect(find.text('Alpine Trip'), findsOneWidget);
+        expect(find.text('City Rent'), findsOneWidget);
+
+        // Search groups filters live by name.
+        await tester.enterText(_textFieldWithLabel('Search groups'), 'Alpine');
+        await tester.pumpAndSettle();
+        expect(find.text('Alpine Trip'), findsOneWidget);
+        expect(find.text('City Rent'), findsNothing);
+
+        // Clear search and uncheck Hide settled groups.
+        await tester.tap(find.byTooltip('Clear search'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilterChip, 'Hide settled groups'));
+        await tester.pumpAndSettle();
+        expect(find.text('Settled Club'), findsOneWidget);
+
+        // Create Group validates invalid email inline before allowing submit.
+        await tester.tap(find.text('New Group'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(_textFieldWithLabel('Group Name'), 'Beach House');
+        await tester.enterText(
+          _textFieldWithLabel('Other Member Emails (comma separated)'),
+          'not-an-email, ok@example.com',
+        );
+        await tester.tap(find.text('Create'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Invalid email(s): not-an-email'), findsOneWidget);
+        expect(find.text('Create Group'), findsOneWidget);
+
+        await tester.enterText(
+          _textFieldWithLabel('Other Member Emails (comma separated)'),
+          'dave@example.com',
+        );
+        await tester.tap(find.text('Create'));
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(HomeShell)),
+            );
+            return container.read(ledgerProvider).groups.length == 4;
+          },
+        );
+
+        expect(find.text('Create Group'), findsNothing);
+        expect(find.text('Beach House'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'GroupDetailScreen filters expenses by search/category/date without altering balances and edits via Group Settings',
+      (tester) async {
+        setLargeViewport(tester);
+
+        final now = DateTime.now();
+        final thisMonthMillis =
+            DateTime(now.year, now.month, 1, 12).millisecondsSinceEpoch;
+        final lastMonthYear = now.month == 1 ? now.year - 1 : now.year;
+        final lastMonth = now.month == 1 ? 12 : now.month - 1;
+        final lastMonthMillis =
+            DateTime(lastMonthYear, lastMonth, 15, 12).millisecondsSinceEpoch;
+
+        const group = ExpenseGroup(
+          id: 'g-s2-detail',
+          name: 'Road Trip',
+          category: GroupCategory.trip,
+          defaultCurrency: 'USD',
+          memberIds: [
+            'alice@example.com',
+            'bob@example.com',
+            'charlie@example.com',
+          ],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          simplifyDebts: true,
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) async {
+            await db.upsertGroupLww(group);
+            await db.upsertExpenseLww(
+              Expense(
+                id: 'e-gd-1',
+                groupId: 'g-s2-detail',
+                title: 'Airport Taxi',
+                amountMinor: 3000,
+                currency: 'USD',
+                category: 'Travel',
+                expenseDateMillis: thisMonthMillis,
+                splitMode: SplitMode.equal,
+                payers: const [
+                  ExpensePayer(userId: 'alice@example.com', paidMinor: 3000),
+                ],
+                splits: const [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 1000),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 1000),
+                  ExpenseSplit(userId: 'charlie@example.com', owedMinor: 1000),
+                ],
+                updatedBy: 'alice@example.com',
+                hlcTimestamp: '0001733097600000-0002-alice@example.com',
+                notes: 'Terminal 2 pickup',
+              ),
+            );
+            await db.upsertExpenseLww(
+              Expense(
+                id: 'e-gd-2',
+                groupId: 'g-s2-detail',
+                title: 'Mountain Lodge',
+                amountMinor: 2000,
+                currency: 'USD',
+                category: 'Lodging',
+                expenseDateMillis: lastMonthMillis,
+                splitMode: SplitMode.equal,
+                payers: const [
+                  ExpensePayer(userId: 'bob@example.com', paidMinor: 2000),
+                ],
+                splits: const [
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 1000),
+                  ExpenseSplit(userId: 'charlie@example.com', owedMinor: 1000),
+                ],
+                updatedBy: 'bob@example.com',
+                hlcTimestamp: '0001733097600000-0003-bob@example.com',
+                notes: 'Late check-in',
+              ),
+            );
+            await db.upsertExpenseLww(
+              Expense(
+                id: 'e-gd-3',
+                groupId: 'g-s2-detail',
+                title: 'Trail Snacks',
+                amountMinor: 1000,
+                currency: 'USD',
+                category: 'Food & Drink',
+                expenseDateMillis: thisMonthMillis,
+                splitMode: SplitMode.equal,
+                payers: const [
+                  ExpensePayer(userId: 'alice@example.com', paidMinor: 1000),
+                ],
+                splits: const [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 500),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 500),
+                ],
+                updatedBy: 'alice@example.com',
+                hlcTimestamp: '0001733097600000-0004-alice@example.com',
+                notes: 'Granola bars',
+              ),
+            );
+          },
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: const GroupDetailScreen(group: group),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(GroupDetailScreen)),
+            );
+            return container.read(ledgerProvider).expenses.length == 3;
+          },
+        );
+
+        void expectBalancesUnchanged() {
+          expect(find.text('Charlie → You'), findsOneWidget);
+          expect(find.text(r'Settle $20.00'), findsOneWidget);
+          expect(find.text('Bob → You'), findsOneWidget);
+          expect(find.text(r'Settle $5.00'), findsOneWidget);
+        }
+
+        expect(find.text('Expenses (3)'), findsOneWidget);
+        expectBalancesUnchanged();
+
+        // Search by title.
+        await tester.enterText(_textFieldWithLabel('Search expenses'), 'Airport');
+        await tester.pumpAndSettle();
+        expect(find.text('Expenses (1 of 3)'), findsOneWidget);
+        expect(find.text('Airport Taxi'), findsOneWidget);
+        expect(find.text('Mountain Lodge'), findsNothing);
+        expect(find.text('Trail Snacks'), findsNothing);
+        expectBalancesUnchanged();
+
+        // Search by notes.
+        await tester.enterText(_textFieldWithLabel('Search expenses'), 'Granola');
+        await tester.pumpAndSettle();
+        expect(find.text('Expenses (1 of 3)'), findsOneWidget);
+        expect(find.text('Trail Snacks'), findsOneWidget);
+        expect(find.text('Airport Taxi'), findsNothing);
+        expectBalancesUnchanged();
+
+        await tester.tap(find.byTooltip('Clear search'));
+        await tester.pumpAndSettle();
+
+        // Category filter chip.
+        await tester.tap(find.widgetWithText(FilterChip, 'Lodging'));
+        await tester.pumpAndSettle();
+        expect(find.text('Expenses (1 of 3)'), findsOneWidget);
+        expect(find.text('Mountain Lodge'), findsOneWidget);
+        expect(find.text('Airport Taxi'), findsNothing);
+        expectBalancesUnchanged();
+
+        await tester.tap(find.widgetWithText(FilterChip, 'All'));
+        await tester.pumpAndSettle();
+
+        // Date filter chips (using current DateTime.now() month boundaries).
+        await tester.tap(find.widgetWithText(ChoiceChip, 'This Month'));
+        await tester.pumpAndSettle();
+        expect(find.text('Expenses (2 of 3)'), findsOneWidget);
+        expect(find.text('Airport Taxi'), findsOneWidget);
+        expect(find.text('Trail Snacks'), findsOneWidget);
+        expect(find.text('Mountain Lodge'), findsNothing);
+        expectBalancesUnchanged();
+
+        await tester.tap(find.widgetWithText(ChoiceChip, 'Last Month'));
+        await tester.pumpAndSettle();
+        expect(find.text('Expenses (1 of 3)'), findsOneWidget);
+        expect(find.text('Mountain Lodge'), findsOneWidget);
+        expect(find.text('Airport Taxi'), findsNothing);
+        expectBalancesUnchanged();
+
+        await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+        await tester.pumpAndSettle();
+        expect(find.text('Expenses (3)'), findsOneWidget);
+
+        // Open Group Settings modal, rename group, and toggle simplifyDebts off.
+        await tester.tap(find.byTooltip('Group Settings'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Group Settings'), findsOneWidget);
+        await tester.enterText(
+          _textFieldWithLabel('Group Name'),
+          'Summer Road Trip',
+        );
+        await tester.tap(
+          find.widgetWithText(SwitchListTile, 'Simplify group debts'),
+        );
+        await tester.tap(find.text('Save'));
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(GroupDetailScreen)),
+            );
+            final g = container.read(ledgerProvider).groups.single;
+            return g.name == 'Summer Road Trip' && !g.simplifyDebts;
+          },
+        );
+
+        expect(find.text('Summer Road Trip'), findsOneWidget);
+        expect(find.text('Direct Pairwise Balances'), findsOneWidget);
+        expect(find.text('Direct'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '_ActivityTab filters by search (notes/group), category, Settlements, and date chips',
+      (tester) async {
+        setLargeViewport(tester);
+
+        final now = DateTime.now();
+        final thisMonthMillis =
+            DateTime(now.year, now.month, 1, 12).millisecondsSinceEpoch;
+        final lastMonthYear = now.month == 1 ? now.year - 1 : now.year;
+        final lastMonth = now.month == 1 ? 12 : now.month - 1;
+        final lastMonthMillis =
+            DateTime(lastMonthYear, lastMonth, 15, 12).millisecondsSinceEpoch;
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) async {
+            await db.upsertGroupLww(
+              const ExpenseGroup(
+                id: 'g-act-1',
+                name: 'Alpine Trip',
+                category: GroupCategory.trip,
+                defaultCurrency: 'USD',
+                memberIds: ['alice@example.com', 'bob@example.com'],
+                createdAtMillis: 2000,
+                hlcTimestamp: '0001733097600000-0001-alice@example.com',
+              ),
+            );
+            await db.upsertGroupLww(
+              const ExpenseGroup(
+                id: 'g-act-2',
+                name: 'City Rent',
+                category: GroupCategory.home,
+                defaultCurrency: 'USD',
+                memberIds: ['alice@example.com', 'bob@example.com'],
+                createdAtMillis: 1000,
+                hlcTimestamp: '0001733097600000-0002-alice@example.com',
+              ),
+            );
+            await db.upsertExpenseLww(
+              Expense(
+                id: 'e-act-1',
+                groupId: 'g-act-1',
+                title: 'Train Pass',
+                amountMinor: 4000,
+                currency: 'USD',
+                category: 'Travel',
+                expenseDateMillis: thisMonthMillis,
+                splitMode: SplitMode.equal,
+                payers: const [
+                  ExpensePayer(userId: 'alice@example.com', paidMinor: 4000),
+                ],
+                splits: const [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 2000),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 2000),
+                ],
+                updatedBy: 'alice@example.com',
+                hlcTimestamp: '0001733097600000-0003-alice@example.com',
+                notes: 'Bullet train',
+              ),
+            );
+            await db.upsertExpenseLww(
+              Expense(
+                id: 'e-act-2',
+                groupId: 'g-act-2',
+                title: 'Bistro Dinner',
+                amountMinor: 2400,
+                currency: 'USD',
+                category: 'Food & Drink',
+                expenseDateMillis: lastMonthMillis,
+                splitMode: SplitMode.equal,
+                payers: const [
+                  ExpensePayer(userId: 'bob@example.com', paidMinor: 2400),
+                ],
+                splits: const [
+                  ExpenseSplit(userId: 'alice@example.com', owedMinor: 1200),
+                  ExpenseSplit(userId: 'bob@example.com', owedMinor: 1200),
+                ],
+                updatedBy: 'bob@example.com',
+                hlcTimestamp: '0001733097600000-0004-bob@example.com',
+              ),
+            );
+            await db.upsertSettlementLww(
+              Settlement(
+                id: 's-act-1',
+                groupId: 'g-act-2',
+                fromUserId: 'bob@example.com',
+                toUserId: 'alice@example.com',
+                amountMinor: 1000,
+                currency: 'USD',
+                settledAtMillis: thisMonthMillis,
+                updatedBy: 'bob@example.com',
+                hlcTimestamp: '0001733097600000-0005-bob@example.com',
+                method: 'UPI',
+                note: 'Split rent',
+              ),
+            );
+          },
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+            ],
+            child: MaterialApp(
+              theme: FairLedgerTheme.light(),
+              home: const HomeShell(),
+            ),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(HomeShell)),
+            );
+            return container.read(ledgerProvider).expenses.length == 2;
+          },
+        );
+
+        await tester.tap(find.text('Activity'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Train Pass'), findsOneWidget);
+        expect(find.text('Bistro Dinner'), findsOneWidget);
+        expect(find.text('Bob paid You'), findsOneWidget);
+
+        // Settlements category chip.
+        await tester.tap(find.widgetWithText(FilterChip, 'Settlements'));
+        await tester.pumpAndSettle();
+        expect(find.text('Bob paid You'), findsOneWidget);
+        expect(find.text('Train Pass'), findsNothing);
+        expect(find.text('Bistro Dinner'), findsNothing);
+
+        // Travel category chip.
+        await tester.tap(find.widgetWithText(FilterChip, 'Travel'));
+        await tester.pumpAndSettle();
+        expect(find.text('Train Pass'), findsOneWidget);
+        expect(find.text('Bob paid You'), findsNothing);
+        expect(find.text('Bistro Dinner'), findsNothing);
+
+        await tester.tap(find.widgetWithText(FilterChip, 'All'));
+        await tester.pumpAndSettle();
+
+        // Date chip: Last Month.
+        await tester.tap(find.widgetWithText(ChoiceChip, 'Last Month'));
+        await tester.pumpAndSettle();
+        expect(find.text('Bistro Dinner'), findsOneWidget);
+        expect(find.text('Train Pass'), findsNothing);
+        expect(find.text('Bob paid You'), findsNothing);
+
+        await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+        await tester.pumpAndSettle();
+
+        // Search by expense notes.
+        await tester.enterText(_textFieldWithLabel('Search activity'), 'Bullet');
+        await tester.pumpAndSettle();
+        expect(find.text('Train Pass'), findsOneWidget);
+        expect(find.text('Bistro Dinner'), findsNothing);
+        expect(find.text('Bob paid You'), findsNothing);
+
+        // Search by group name.
+        await tester.enterText(
+          _textFieldWithLabel('Search activity'),
+          'City Rent',
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Bistro Dinner'), findsOneWidget);
+        expect(find.text('Bob paid You'), findsOneWidget);
+        expect(find.text('Train Pass'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'SettingsScreen edits display name, updates default currency (pre-selected in Create Group), switches FairLedgerApp theme, and guards Sign Out when outbox is non-empty',
+      (tester) async {
+        setLargeViewport(tester);
+
+        const group = ExpenseGroup(
+          id: 'g-settings',
+          name: 'Weekend Trip',
+          category: GroupCategory.trip,
+          defaultCurrency: 'USD',
+          memberIds: ['alice@example.com', 'bob@example.com'],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0001733097600000-0001-alice@example.com',
+        );
+
+        final harness = await createHarness(
+          tester,
+          seed: (db) async {
+            await db.upsertGroupLww(group);
+            await db.enqueueOutbox(
+              SyncOperation(
+                schemaVersion: 2,
+                opId: 'op-pending-1',
+                groupId: group.id,
+                authorId: 'alice@example.com',
+                hlcTimestamp: group.hlcTimestamp,
+                type: SyncOpType.upsertGroup,
+                payload: group.toJson(),
+              ),
+            );
+          },
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              localDbProvider.overrideWithValue(harness.localDb),
+              syncRepoProvider.overrideWithValue(harness.sync),
+            ],
+            child: const FairLedgerApp(),
+          ),
+        );
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(HomeShell)),
+            );
+            return container.read(ledgerProvider).pendingOutboxCount == 1 &&
+                container.read(settingsProvider).isLoaded;
+          },
+        );
+
+        // Navigate to SettingsScreen via HomeShell AppBar gear icon.
+        await tester.tap(find.byTooltip('Settings'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(SettingsScreen), findsOneWidget);
+        expect(find.text('Privacy & Zero-Limit Promise'), findsOneWidget);
+
+        // Edit display name.
+        await tester.enterText(
+          _textFieldWithLabel('Display Name'),
+          'Alice Prime',
+        );
+        await tester.tap(find.text('Save Name'));
+
+        await _settleFfi(
+          tester,
+          until: () {
+            final container = ProviderScope.containerOf(
+              tester.element(find.byType(SettingsScreen)),
+            );
+            return container.read(settingsProvider).displayName == 'Alice Prime';
+          },
+        );
+
+        final savedAlice = await harness.localDb.getUserById('alice@example.com');
+        expect(savedAlice?.displayName, 'Alice Prime');
+
+        // Change default currency to EUR.
+        await tester.tap(find.text(r'USD ($)'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('EUR (€)').last);
+        await tester.pumpAndSettle();
+
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(SettingsScreen)),
+        );
+        expect(container.read(settingsProvider).defaultCurrency, 'EUR');
+
+        // Switch FairLedgerApp theme to Dark then Light.
+        await tester.tap(find.text('Dark'));
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+          ThemeMode.dark,
+        );
+        expect(
+          Theme.of(tester.element(find.byType(SettingsScreen))).brightness,
+          Brightness.dark,
+        );
+
+        await tester.tap(find.text('Light'));
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+          ThemeMode.light,
+        );
+        expect(
+          Theme.of(tester.element(find.byType(SettingsScreen))).brightness,
+          Brightness.light,
+        );
+
+        // Go back to HomeShell and verify Create Group pre-selects EUR.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('New Group'));
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('EUR'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+
+        // Return to SettingsScreen and test Sign Out guard with pending outbox.
+        await tester.tap(find.byTooltip('Settings'));
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(find.text('Sign Out'), 200);
+        await tester.tap(find.text('Sign Out'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Unsynced Changes'), findsOneWidget);
+        expect(
+          find.textContaining('1 unsynced local change(s)'),
+          findsOneWidget,
+        );
+
+        // Cancel keeps user signed in.
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(container.read(ledgerProvider).currentUser, isNotNull);
+
+        // Confirm Sign Out signs the user out.
+        await tester.tap(find.text('Sign Out'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Sign Out'));
+
+        await _settleFfi(
+          tester,
+          until: () => container.read(ledgerProvider).currentUser == null,
+        );
+        expect(container.read(ledgerProvider).currentUser, isNull);
       },
     );
   });

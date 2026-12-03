@@ -76,3 +76,65 @@ class DisplayNameHelper {
         !domain.endsWith('.');
   }
 }
+
+/// Date-range presets shared across `GroupDetailScreen` and `_ActivityTab`.
+enum DateRangePreset {
+  all,
+  thisMonth,
+  lastMonth,
+}
+
+class DateFilterHelper {
+  const DateFilterHelper._();
+
+  static String label(DateRangePreset preset) {
+    switch (preset) {
+      case DateRangePreset.all:
+        return 'All';
+      case DateRangePreset.thisMonth:
+        return 'This Month';
+      case DateRangePreset.lastMonth:
+        return 'Last Month';
+    }
+  }
+
+  static bool matchesPreset(
+    int timestampMillis,
+    DateRangePreset preset, {
+    DateTime? now,
+  }) {
+    if (preset == DateRangePreset.all) return true;
+    final dt = DateTime.fromMillisecondsSinceEpoch(timestampMillis).toLocal();
+    final refNow = (now ?? DateTime.now()).toLocal();
+
+    if (preset == DateRangePreset.thisMonth) {
+      return dt.year == refNow.year && dt.month == refNow.month;
+    }
+
+    final lastMonthYear = refNow.month == 1 ? refNow.year - 1 : refNow.year;
+    final lastMonth = refNow.month == 1 ? 12 : refNow.month - 1;
+    return dt.year == lastMonthYear && dt.month == lastMonth;
+  }
+
+  /// Human-friendly relative timestamp label (e.g., `"Just now"`, `"5m ago"`).
+  static String formatRelativeTime(int timestampMillis, {DateTime? now}) {
+    final then = DateTime.fromMillisecondsSinceEpoch(timestampMillis);
+    final refNow = now ?? DateTime.now();
+    final diff = refNow.difference(then);
+
+    if (diff.isNegative || diff.inSeconds < 60) {
+      return 'Just now';
+    }
+    if (diff.inMinutes < 60) {
+      return '${diff.inMinutes}m ago';
+    }
+    if (diff.inHours < 24) {
+      return '${diff.inHours}h ago';
+    }
+    if (diff.inDays < 30) {
+      return '${diff.inDays}d ago';
+    }
+    final months = diff.inDays ~/ 30;
+    return '${months}mo ago';
+  }
+}
