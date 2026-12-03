@@ -1737,6 +1737,8 @@ void main() {
         expect(find.text('Mountain Lodge'), findsNothing);
         expectBalancesUnchanged();
 
+        await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'Last Month'));
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(ChoiceChip, 'Last Month'));
         await tester.pumpAndSettle();
         expect(find.text('Expenses (1 of 3)'), findsOneWidget);
@@ -1744,6 +1746,8 @@ void main() {
         expect(find.text('Airport Taxi'), findsNothing);
         expectBalancesUnchanged();
 
+        await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'All'));
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
         await tester.pumpAndSettle();
         expect(find.text('Expenses (3)'), findsOneWidget);
@@ -1942,6 +1946,8 @@ void main() {
         expect(find.text('Train Pass'), findsNothing);
         expect(find.text('Bob paid You'), findsNothing);
 
+        await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'All'));
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
         await tester.pumpAndSettle();
 
