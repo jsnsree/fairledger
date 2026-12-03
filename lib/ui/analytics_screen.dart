@@ -1054,7 +1054,7 @@ class _MonthlyTrendCard extends StatelessWidget {
                     leftTitles: AxisTitles(
                       sideTitles: SideTitles(
                         showTitles: true,
-                        reservedWidth: 56,
+                        reservedSize: 56,
                         interval: interval,
                         getTitlesWidget: (value, meta) {
                           if (value < 0) return const SizedBox.shrink();
@@ -1075,7 +1075,7 @@ class _MonthlyTrendCard extends StatelessWidget {
                     bottomTitles: AxisTitles(
                       sideTitles: SideTitles(
                         showTitles: true,
-                        reservedWidth: 28,
+                        reservedSize: 28,
                         getTitlesWidget: (value, meta) {
                           final idx = value.toInt();
                           if (idx < 0 || idx >= trend.length) {

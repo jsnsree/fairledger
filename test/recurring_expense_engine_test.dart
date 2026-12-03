@@ -711,7 +711,7 @@ void main() {
         category: GroupCategory.home,
         currency: 'USD',
         creatorId: alice.id,
-        memberIds: const [alice.id, bob.id],
+        memberIds: [alice.id, bob.id],
       );
 
       final jan15 = _utcMillis(2025, 1, 15, 9, 0);
@@ -821,7 +821,7 @@ void main() {
         category: GroupCategory.home,
         currency: 'USD',
         creatorId: alice.id,
-        memberIds: const [alice.id, 'bob@example.com'],
+        memberIds: [alice.id, 'bob@example.com'],
       );
 
       final jan10 = _utcMillis(2025, 1, 10, 8, 0);
@@ -858,7 +858,7 @@ void main() {
         category: GroupCategory.other,
         currency: 'USD',
         creatorId: alice.id,
-        memberIds: const [alice.id, 'bob@example.com'],
+        memberIds: [alice.id, 'bob@example.com'],
       );
 
       final jan10 = _utcMillis(2025, 1, 10, 10, 0);
@@ -911,7 +911,7 @@ void main() {
         category: GroupCategory.friends,
         currency: 'USD',
         creatorId: alice.id,
-        memberIds: const [alice.id, 'bob@example.com'],
+        memberIds: [alice.id, 'bob@example.com'],
       );
 
       final week1 = _utcMillis(2025, 1, 6, 12, 0);
