@@ -5,13 +5,18 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 
+import '../data/recurring_expense_engine.dart';
+import '../domain/itemized_split_calculator.dart';
 import '../domain/models.dart';
 import '../domain/money.dart';
+import '../domain/receipt_ocr_parser.dart';
 import '../domain/split_calculator.dart';
 import '../state/ledger_providers.dart';
 import 'display_name_helper.dart';
+import 'itemized_split_sheet.dart';
 import 'ocr_review_sheet.dart';
 import 'receipt_viewer_screen.dart';
+import 'recurring_rules_sheet.dart';
 import 'theme.dart';
 
 typedef ReceiptImagePicker = Future<String?> Function(ImageSource source);
@@ -71,6 +76,15 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
   bool _receiptBusy = false;
   String? _receiptStatusBanner;
 
+  // Itemized receipt & recurring schedule state
+  ItemizedReceiptPayload? _itemizedPayload;
+  ItemizedSplitResult? _itemizedResult;
+  List<OcrLineItem> _ocrLineItems = const [];
+  int? _ocrTaxMinor;
+  int? _ocrTipMinor;
+  RecurrenceFrequency? _repeatFrequency;
+  DateTime? _repeatEndDate;
+
   static const _categories = [
     'Food & Drink',
     'Groceries',
@@ -82,6 +96,9 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
   ];
 
   bool get _isEditing => widget.expenseToEdit != null;
+
+  bool get _isItemizedActive =>
+      _itemizedPayload != null && _itemizedResult != null;
 
   String get _groupCurrency {
     final normalized = widget.group.defaultCurrency.trim().toUpperCase();
@@ -179,6 +196,18 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
         );
       }
 
+      if (edit.itemizedPayload != null) {
+        _itemizedPayload = edit.itemizedPayload;
+        try {
+          _itemizedResult = ItemizedSplitCalculator.calculateFromPayload(
+            memberIds: _allMembers,
+            payload: edit.itemizedPayload!,
+          );
+        } catch (_) {
+          _itemizedResult = null;
+        }
+      }
+
       if (_isForeignCurrency) {
         if (_hasMatchingEditSnapshot(edit, _currency)) {
           _fxRateController.text = Money.formatFxRateMicros(
@@ -259,6 +288,8 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
 
     setState(() {
       _currency = nextCurrency;
+      _itemizedPayload = null;
+      _itemizedResult = null;
       _validationError = null;
     });
 
@@ -555,6 +586,9 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
         if (confirmed.receiptDate != null) {
           _selectedDate = confirmed.receiptDate!;
         }
+        _ocrLineItems = confirmed.lineItems;
+        _ocrTaxMinor = confirmed.taxMinor;
+        _ocrTipMinor = confirmed.tipMinor;
       });
     } catch (e) {
       if (!mounted) return;
@@ -618,6 +652,74 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
     );
   }
 
+  Future<void> _openItemizedSplitSheet() async {
+    final result = await showModalBottomSheet<ItemizedSplitResult>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => ItemizedSplitSheet(
+        group: widget.group,
+        currency: _currency,
+        memberIds: _allMembers,
+        initialPayload: _itemizedPayload,
+        initialOcrItems: _itemizedPayload == null ? _ocrLineItems : const [],
+        initialTaxMinor: _itemizedPayload == null ? _ocrTaxMinor : null,
+        initialTipMinor: _itemizedPayload == null ? _ocrTipMinor : null,
+      ),
+    );
+    if (!mounted || result == null) return;
+    setState(() {
+      _itemizedResult = result;
+      _itemizedPayload = result.payload;
+      _splitMode = SplitMode.exact;
+      _includedMembers
+        ..clear()
+        ..addAll(result.splits.map((s) => s.userId));
+      _amountController.text = _formatMoneyInput(
+        Money(minorUnits: result.grandTotalMinor, currency: _currency),
+      );
+      for (final m in _allMembers) {
+        _memberControllers[m]?.text = '';
+      }
+      for (final split in result.splits) {
+        _memberControllers[split.userId]?.text = _formatMoneyInput(
+          Money(minorUnits: split.owedMinor, currency: _currency),
+        );
+      }
+      _validationError = null;
+    });
+  }
+
+  void _clearItemizedSplit() {
+    setState(() {
+      _itemizedPayload = null;
+      _itemizedResult = null;
+      _validationError = null;
+    });
+  }
+
+  Future<void> _pickRepeatEndDate() async {
+    final base = DateTime(
+      _selectedDate.year,
+      _selectedDate.month,
+      _selectedDate.day,
+    );
+    final initial =
+        _repeatEndDate != null && !_repeatEndDate!.isBefore(base)
+            ? _repeatEndDate!
+            : base;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: base,
+      lastDate: DateTime(2100),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _repeatEndDate = DateTime(picked.year, picked.month, picked.day);
+      });
+    }
+  }
+
   void _onSplitModeChanged(SplitMode mode) {
     setState(() {
       _splitMode = mode;
@@ -632,7 +734,7 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
   }
 
   ({String text, bool isError})? _buildLiveStatus() {
-    if (_includedMembers.isEmpty) {
+    if (!_isItemizedActive && _includedMembers.isEmpty) {
       return (
         text: 'Select at least one participant to split this expense.',
         isError: true,
@@ -640,18 +742,22 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
     }
 
     int? totalMinor;
-    final amountText = _amountController.text.trim();
-    if (amountText.isNotEmpty) {
-      try {
-        final parsed = Money.parseMajor(amountText, _currency);
-        if (parsed.minorUnits > 0) {
-          totalMinor = parsed.minorUnits;
+    if (_isItemizedActive) {
+      totalMinor = _itemizedResult!.grandTotalMinor;
+    } else {
+      final amountText = _amountController.text.trim();
+      if (amountText.isNotEmpty) {
+        try {
+          final parsed = Money.parseMajor(amountText, _currency);
+          if (parsed.minorUnits > 0) {
+            totalMinor = parsed.minorUnits;
+          }
+        } on FormatException {
+          return (
+            text: 'Enter a valid amount in $_currency.',
+            isError: true,
+          );
         }
-      } on FormatException {
-        return (
-          text: 'Enter a valid amount in $_currency.',
-          isError: true,
-        );
       }
     }
 
@@ -685,6 +791,18 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
           isError: true,
         );
       }
+    }
+
+    if (_isItemizedActive) {
+      final totalFmt = Money(
+        minorUnits: totalMinor,
+        currency: _currency,
+      ).format();
+      return (
+        text:
+            'Itemized Receipt Applied (${_itemizedPayload!.items.length} items • $totalFmt)',
+        isError: false,
+      );
     }
 
     final participants = _selectedMembers;
@@ -828,9 +946,110 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
       if (title.isEmpty) {
         throw const FormatException('Please enter a description');
       }
-      final money = Money.parseMajor(_amountController.text, _currency);
-      if (money.minorUnits <= 0) {
-        throw const FormatException('Amount must be greater than zero');
+
+      final int totalMinor;
+      final SplitMode effectiveSplitMode;
+      final List<ExpenseSplit> splits;
+      final ItemizedReceiptPayload? effectiveItemizedPayload;
+
+      if (_isItemizedActive) {
+        totalMinor = _itemizedResult!.grandTotalMinor;
+        effectiveSplitMode = SplitMode.exact;
+        splits = _itemizedResult!.splits;
+        effectiveItemizedPayload = _itemizedPayload;
+      } else {
+        final money = Money.parseMajor(_amountController.text, _currency);
+        if (money.minorUnits <= 0) {
+          throw const FormatException('Amount must be greater than zero');
+        }
+        totalMinor = money.minorUnits;
+        effectiveSplitMode = _splitMode;
+        effectiveItemizedPayload = null;
+
+        final members = _selectedMembers;
+        if (members.isEmpty) {
+          throw const FormatException('Select at least one participant');
+        }
+
+        switch (_splitMode) {
+          case SplitMode.equal:
+            splits = SplitCalculator.splitEqual(
+              totalMinor: totalMinor,
+              participantIds: members,
+            );
+            break;
+          case SplitMode.exact:
+            final exactMap = <String, int>{};
+            for (final m in members) {
+              final text = _memberControllers[m]!.text.trim();
+              exactMap[m] = text.isEmpty
+                  ? 0
+                  : Money.parseMajor(text, _currency).minorUnits;
+            }
+            splits = SplitCalculator.splitExact(
+              totalMinor: totalMinor,
+              exactMinorByUser: exactMap,
+            );
+            break;
+          case SplitMode.percentage:
+            final pctMap = <String, double>{};
+            for (final m in members) {
+              final text = _memberControllers[m]!.text.trim();
+              pctMap[m] = text.isEmpty ? 0.0 : double.parse(text);
+            }
+            splits = SplitCalculator.splitPercentage(
+              totalMinor: totalMinor,
+              percentByUser: pctMap,
+            );
+            break;
+          case SplitMode.shares:
+            final sharesMap = <String, double>{};
+            for (final m in members) {
+              final text = _memberControllers[m]!.text.trim();
+              sharesMap[m] = text.isEmpty ? 1.0 : double.parse(text);
+            }
+            splits = SplitCalculator.splitShares(
+              totalMinor: totalMinor,
+              sharesByUser: sharesMap,
+            );
+            break;
+          case SplitMode.adjustment:
+            final adjMap = <String, int>{};
+            for (final m in members) {
+              final text = _memberControllers[m]!.text.trim();
+              adjMap[m] = text.isEmpty
+                  ? 0
+                  : Money.parseMajor(text, _currency).minorUnits;
+            }
+            splits = SplitCalculator.splitAdjustment(
+              totalMinor: totalMinor,
+              adjustmentMinorByUser: adjMap,
+            );
+            break;
+        }
+      }
+
+      int? repeatEndMillis;
+      if (!_isEditing && _repeatFrequency != null && _repeatEndDate != null) {
+        final selectedDay = DateTime(
+          _selectedDate.year,
+          _selectedDate.month,
+          _selectedDate.day,
+        );
+        if (_repeatEndDate!.isBefore(selectedDay)) {
+          throw const FormatException(
+            'Repeat end date cannot be before the expense date',
+          );
+        }
+        repeatEndMillis = DateTime.utc(
+          _repeatEndDate!.year,
+          _repeatEndDate!.month,
+          _repeatEndDate!.day,
+          23,
+          59,
+          59,
+          999,
+        ).millisecondsSinceEpoch;
       }
 
       String? fxBaseCurrency;
@@ -862,71 +1081,10 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
         }
       }
 
-      final members = _selectedMembers;
-      if (members.isEmpty) {
-        throw const FormatException('Select at least one participant');
-      }
+      final payers = _buildPayers(totalMinor);
 
-      final payers = _buildPayers(money.minorUnits);
-      final List<ExpenseSplit> splits;
-
-      switch (_splitMode) {
-        case SplitMode.equal:
-          splits = SplitCalculator.splitEqual(
-            totalMinor: money.minorUnits,
-            participantIds: members,
-          );
-          break;
-        case SplitMode.exact:
-          final exactMap = <String, int>{};
-          for (final m in members) {
-            final text = _memberControllers[m]!.text.trim();
-            exactMap[m] = text.isEmpty
-                ? 0
-                : Money.parseMajor(text, _currency).minorUnits;
-          }
-          splits = SplitCalculator.splitExact(
-            totalMinor: money.minorUnits,
-            exactMinorByUser: exactMap,
-          );
-          break;
-        case SplitMode.percentage:
-          final pctMap = <String, double>{};
-          for (final m in members) {
-            final text = _memberControllers[m]!.text.trim();
-            pctMap[m] = text.isEmpty ? 0.0 : double.parse(text);
-          }
-          splits = SplitCalculator.splitPercentage(
-            totalMinor: money.minorUnits,
-            percentByUser: pctMap,
-          );
-          break;
-        case SplitMode.shares:
-          final sharesMap = <String, double>{};
-          for (final m in members) {
-            final text = _memberControllers[m]!.text.trim();
-            sharesMap[m] = text.isEmpty ? 1.0 : double.parse(text);
-          }
-          splits = SplitCalculator.splitShares(
-            totalMinor: money.minorUnits,
-            sharesByUser: sharesMap,
-          );
-          break;
-        case SplitMode.adjustment:
-          final adjMap = <String, int>{};
-          for (final m in members) {
-            final text = _memberControllers[m]!.text.trim();
-            adjMap[m] = text.isEmpty
-                ? 0
-                : Money.parseMajor(text, _currency).minorUnits;
-          }
-          splits = SplitCalculator.splitAdjustment(
-            totalMinor: money.minorUnits,
-            adjustmentMinorByUser: adjMap,
-          );
-          break;
-      }
-
+      if (!mounted) return;
+      final notifier = ref.read(ledgerProvider.notifier);
       setState(() => _submitting = true);
       final trimmedNotes = _notesController.text.trim();
       final notesValue = trimmedNotes.isEmpty ? null : trimmedNotes;
@@ -938,14 +1096,14 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
         final isReplacingReceipt =
             _receiptLocalId != null && _receiptLocalId != edit.receiptLocalId;
 
-        await ref.read(ledgerProvider.notifier).updateExpense(
+        await notifier.updateExpense(
               edit.copyWith(
                 title: title,
-                amountMinor: money.minorUnits,
+                amountMinor: totalMinor,
                 currency: _currency,
                 category: _category,
                 expenseDateMillis: dateMillis,
-                splitMode: _splitMode,
+                splitMode: effectiveSplitMode,
                 payers: payers,
                 splits: splits,
                 notes: notesValue,
@@ -959,17 +1117,62 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
                 clearReceiptLocalId: isRemovingReceipt,
                 clearReceiptDriveFileId:
                     isRemovingReceipt || isReplacingReceipt,
+                itemizedPayload: effectiveItemizedPayload,
+                clearItemizedPayload: effectiveItemizedPayload == null,
               ),
               receiptLocalPath: isRemovingReceipt ? null : _receiptLocalPath,
             );
       } else {
-        await ref.read(ledgerProvider.notifier).addExpense(
+        String? createdRuleId;
+        final repeatFrequency = _repeatFrequency;
+        if (repeatFrequency != null) {
+          final anchorDay = _selectedDate.day.clamp(1, 31);
+          final scheduleBaseMillis = DateTime.utc(
+            _selectedDate.year,
+            _selectedDate.month,
+            _selectedDate.day,
+            _selectedDate.hour,
+            _selectedDate.minute,
+          ).millisecondsSinceEpoch;
+          final nextDueMillis = RecurringExpenseEngine.advanceDueMillis(
+            currentDueMillis: scheduleBaseMillis,
+            frequency: repeatFrequency,
+            anchorDay: anchorDay,
+          );
+          final template = RecurringExpenseTemplate(
+            title: title,
+            amountMinor: totalMinor,
+            currency: _currency,
+            category: _category,
+            splitMode: effectiveSplitMode,
+            payers: payers,
+            splits: splits,
+            notes: notesValue,
+            fxBaseCurrency: _isForeignCurrency ? fxBaseCurrency : null,
+            fxQuoteCurrency: _isForeignCurrency ? fxQuoteCurrency : null,
+            fxRateMicros: _isForeignCurrency ? fxRateMicros : null,
+            fxRateDate: _isForeignCurrency ? fxRateDate : null,
+            itemizedPayload: effectiveItemizedPayload,
+          );
+          final rule = await notifier.createRecurringRule(
+                groupId: widget.group.id,
+                frequency: repeatFrequency,
+                template: template,
+                anchorDay: anchorDay,
+                nextDueMillis: nextDueMillis,
+                endMillis: repeatEndMillis,
+                createInitialExpense: false,
+              );
+          createdRuleId = rule.id;
+        }
+
+        await notifier.addExpense(
               groupId: widget.group.id,
               title: title,
-              amountMinor: money.minorUnits,
+              amountMinor: totalMinor,
               currency: _currency,
               category: _category,
-              splitMode: _splitMode,
+              splitMode: effectiveSplitMode,
               payers: payers,
               splits: splits,
               expenseDateMillis: dateMillis,
@@ -980,6 +1183,8 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
               fxRateDate: fxRateDate,
               receiptLocalId: _receiptLocalId,
               receiptLocalPath: _receiptLocalPath,
+              itemizedPayload: effectiveItemizedPayload,
+              recurringRuleId: createdRuleId,
             );
       }
 
@@ -1276,6 +1481,158 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
     );
   }
 
+  Widget _buildRepeatSection(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        DropdownButtonFormField<RecurrenceFrequency?>(
+          value: _repeatFrequency,
+          decoration: const InputDecoration(
+            labelText: 'Repeat',
+            prefixIcon: Icon(Icons.repeat),
+            border: OutlineInputBorder(),
+          ),
+          items: [
+            const DropdownMenuItem<RecurrenceFrequency?>(
+              value: null,
+              child: Text('Never'),
+            ),
+            for (final freq in RecurrenceFrequency.values)
+              DropdownMenuItem<RecurrenceFrequency?>(
+                value: freq,
+                child: Text(RecurringScheduleHelper.frequencyLabel(freq)),
+              ),
+          ],
+          onChanged: (v) {
+            setState(() {
+              _repeatFrequency = v;
+              if (v == null) {
+                _repeatEndDate = null;
+              }
+            });
+          },
+        ),
+        if (_repeatFrequency != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            RecurringScheduleHelper.describeSchedule(
+              _repeatFrequency!,
+              anchorDay: _selectedDate.day,
+            ),
+            style: textTheme.bodySmall?.copyWith(
+              color: scheme.primary,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _pickRepeatEndDate,
+                  icon: const Icon(Icons.event_available_outlined),
+                  label: Text(
+                    _repeatEndDate != null
+                        ? 'End Date: ${DateFormat.yMMMd().format(_repeatEndDate!)}'
+                        : 'End Date: Until paused',
+                  ),
+                ),
+              ),
+              if (_repeatEndDate != null) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: 'Clear end date',
+                  onPressed: () => setState(() => _repeatEndDate = null),
+                  icon: const Icon(Icons.clear),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildItemizedSummaryCard(BuildContext context, LedgerState state) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final payload = _itemizedPayload!;
+    final result = _itemizedResult!;
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.list_alt_outlined, size: 20, color: scheme.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Itemized Receipt Applied (${payload.items.length} items)',
+                    style: textTheme.titleSmall?.copyWith(
+                      color: scheme.primary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Grand Total: ${Money(minorUnits: result.grandTotalMinor, currency: _currency).format()}'
+              '${payload.taxMinor > 0 ? ' • Tax ${Money(minorUnits: payload.taxMinor, currency: _currency).format()}' : ''}'
+              '${payload.tipMinor > 0 ? ' • Tip ${Money(minorUnits: payload.tipMinor, currency: _currency).format()}' : ''}'
+              '${payload.discountMinor > 0 ? ' • Discount -${Money(minorUnits: payload.discountMinor, currency: _currency).format()}' : ''}',
+              style: textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final split in result.splits)
+                  Chip(
+                    label: Text(
+                      '${DisplayNameHelper.resolveFromState(split.userId, state)}: '
+                      '${Money(minorUnits: split.owedMinor, currency: _currency).format()}',
+                      style: textTheme.labelSmall,
+                    ),
+                    visualDensity: VisualDensity.compact,
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: _clearItemizedSplit,
+                  child: Text(
+                    'Clear Itemized',
+                    style: TextStyle(color: scheme.error),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.tonalIcon(
+                  onPressed: _openItemizedSplitSheet,
+                  icon: const Icon(Icons.edit_outlined, size: 18),
+                  label: const Text('Edit Items'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(ledgerProvider);
@@ -1316,11 +1673,15 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
                 Expanded(
                   child: TextField(
                     controller: _amountController,
+                    readOnly: _isItemizedActive,
                     onChanged: (_) => setState(() {}),
                     keyboardType:
                         const TextInputType.numberWithOptions(decimal: true),
                     decoration: InputDecoration(
                       labelText: 'Amount ($_currency)',
+                      helperText: _isItemizedActive
+                          ? 'Total set by itemized receipt'
+                          : null,
                       border: const OutlineInputBorder(),
                     ),
                   ),
@@ -1376,6 +1737,10 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
                 'Date: ${DateFormat.yMMMd().format(_selectedDate)}',
               ),
             ),
+            if (!_isEditing) ...[
+              const SizedBox(height: 10),
+              _buildRepeatSection(context),
+            ],
             const SizedBox(height: 10),
             _buildReceiptSection(context),
             const SizedBox(height: 8),
@@ -1422,59 +1787,74 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
                   ),
                 ),
             const SizedBox(height: 12),
-            Text(
-              'Split among (${_selectedMembers.length}/${_allMembers.length})',
-              style: Theme.of(context).textTheme.titleSmall,
-            ),
-            for (final member in _allMembers)
-              CheckboxListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                title: Text(DisplayNameHelper.resolveFromState(member, state)),
-                value: _includedMembers.contains(member),
-                onChanged: (checked) {
-                  setState(() {
-                    if (checked == true) {
-                      _includedMembers.add(member);
-                    } else {
-                      _includedMembers.remove(member);
-                    }
-                  });
-                },
-              ),
-            const SizedBox(height: 8),
-            SegmentedButton<SplitMode>(
-              segments: const [
-                ButtonSegment(value: SplitMode.equal, label: Text('=')),
-                ButtonSegment(value: SplitMode.exact, label: Text('Exact')),
-                ButtonSegment(value: SplitMode.percentage, label: Text('%')),
-                ButtonSegment(value: SplitMode.shares, label: Text('Shares')),
-                ButtonSegment(value: SplitMode.adjustment, label: Text('+/-')),
-              ],
-              selected: {_splitMode},
-              onSelectionChanged: (sel) => _onSplitModeChanged(sel.first),
-            ),
-            if (_splitMode != SplitMode.equal) ...[
-              const SizedBox(height: 12),
-              for (final member in _selectedMembers)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: TextField(
-                    controller: _memberControllers[member],
-                    onChanged: (_) => setState(() {}),
-                    keyboardType: TextInputType.numberWithOptions(
-                      decimal: true,
-                      signed: _splitMode == SplitMode.adjustment,
-                    ),
-                    decoration: InputDecoration(
-                      labelText:
-                          '${DisplayNameHelper.resolveFromState(member, state)} (${_splitMode.name})',
-                      border: const OutlineInputBorder(),
-                      isDense: true,
+            if (_isItemizedActive) ...[
+              _buildItemizedSummaryCard(context, state),
+            ] else ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Split among (${_selectedMembers.length}/${_allMembers.length})',
+                      style: Theme.of(context).textTheme.titleSmall,
                     ),
                   ),
+                  OutlinedButton.icon(
+                    onPressed: _openItemizedSplitSheet,
+                    icon: const Icon(Icons.list_alt_outlined, size: 18),
+                    label: const Text('Itemize Receipt'),
+                  ),
+                ],
+              ),
+              for (final member in _allMembers)
+                CheckboxListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: Text(DisplayNameHelper.resolveFromState(member, state)),
+                  value: _includedMembers.contains(member),
+                  onChanged: (checked) {
+                    setState(() {
+                      if (checked == true) {
+                        _includedMembers.add(member);
+                      } else {
+                        _includedMembers.remove(member);
+                      }
+                    });
+                  },
                 ),
+              const SizedBox(height: 8),
+              SegmentedButton<SplitMode>(
+                segments: const [
+                  ButtonSegment(value: SplitMode.equal, label: Text('=')),
+                  ButtonSegment(value: SplitMode.exact, label: Text('Exact')),
+                  ButtonSegment(value: SplitMode.percentage, label: Text('%')),
+                  ButtonSegment(value: SplitMode.shares, label: Text('Shares')),
+                  ButtonSegment(value: SplitMode.adjustment, label: Text('+/-')),
+                ],
+                selected: {_splitMode},
+                onSelectionChanged: (sel) => _onSplitModeChanged(sel.first),
+              ),
+              if (_splitMode != SplitMode.equal) ...[
+                const SizedBox(height: 12),
+                for (final member in _selectedMembers)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: TextField(
+                      controller: _memberControllers[member],
+                      onChanged: (_) => setState(() {}),
+                      keyboardType: TextInputType.numberWithOptions(
+                        decimal: true,
+                        signed: _splitMode == SplitMode.adjustment,
+                      ),
+                      decoration: InputDecoration(
+                        labelText:
+                            '${DisplayNameHelper.resolveFromState(member, state)} (${_splitMode.name})',
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+              ],
             ],
             const SizedBox(height: 10),
             TextField(

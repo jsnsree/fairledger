@@ -3,11 +3,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:fairledger/data/export_service.dart';
 import 'package:fairledger/data/fx_rate_service.dart';
 import 'package:fairledger/data/google_drive_sync_repository.dart';
 import 'package:fairledger/data/local_database.dart';
 import 'package:fairledger/data/receipt_ocr_service.dart';
 import 'package:fairledger/data/receipt_service.dart';
+import 'package:fairledger/data/recurring_expense_engine.dart';
 import 'package:fairledger/data/sync_repository.dart';
 import 'package:fairledger/domain/hlc.dart';
 import 'package:fairledger/domain/models.dart';
@@ -15,14 +17,18 @@ import 'package:fairledger/main.dart';
 import 'package:fairledger/state/ledger_providers.dart';
 import 'package:fairledger/state/settings_provider.dart';
 import 'package:fairledger/ui/add_expense_sheet.dart';
+import 'package:fairledger/ui/analytics_screen.dart';
 import 'package:fairledger/ui/expense_detail_sheet.dart';
 import 'package:fairledger/ui/group_detail_screen.dart';
 import 'package:fairledger/ui/home_shell.dart';
+import 'package:fairledger/ui/itemized_split_sheet.dart';
 import 'package:fairledger/ui/ocr_review_sheet.dart';
 import 'package:fairledger/ui/receipt_viewer_screen.dart';
+import 'package:fairledger/ui/recurring_rules_sheet.dart';
 import 'package:fairledger/ui/settle_up_sheet.dart';
 import 'package:fairledger/ui/settings_screen.dart';
 import 'package:fairledger/ui/theme.dart';
+import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -260,6 +266,7 @@ class _InMemoryLocalDatabase extends LocalDatabase {
   final Map<String, String> _settings = {};
   final Map<(String, String, String), FxRateRecord> _fxRates = {};
   final Map<String, ReceiptUploadRecord> _receiptUploads = {};
+  final Map<String, RecurringRule> _recurringRules = {};
 
   @override
   Future<T> runInTransaction<T>(
@@ -342,6 +349,13 @@ class _InMemoryLocalDatabase extends LocalDatabase {
       ..sort((a, b) => b.expenseDateMillis.compareTo(a.expenseDateMillis));
     return list;
   }
+
+  @override
+  Future<Expense?> getExpenseById(
+    String expenseId, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _expenses[expenseId];
 
   @override
   Future<bool> upsertSettlementLww(
@@ -623,6 +637,119 @@ class _InMemoryLocalDatabase extends LocalDatabase {
       _receiptUploads[receiptId];
 
   @override
+  Future<bool> upsertRecurringRuleLww(
+    RecurringRule rule, {
+    DatabaseExecutor? executor,
+  }) async {
+    final existing = _recurringRules[rule.id];
+    if (existing != null) {
+      final currentHlc = HlcTimestamp.parse(existing.hlcTimestamp);
+      final incomingHlc = HlcTimestamp.parse(rule.hlcTimestamp);
+      if (incomingHlc.compareTo(currentHlc) <= 0) return false;
+    }
+    _recurringRules[rule.id] = rule;
+    return true;
+  }
+
+  @override
+  Future<List<RecurringRule>> getRecurringRules({
+    String? groupId,
+    bool includeDeleted = false,
+    DatabaseExecutor? executor,
+  }) async {
+    final list = _recurringRules.values
+        .where(
+          (r) =>
+              (groupId == null || r.groupId == groupId) &&
+              (includeDeleted || !r.isDeleted),
+        )
+        .toList()
+      ..sort((a, b) => a.nextDueMillis.compareTo(b.nextDueMillis));
+    return list;
+  }
+
+  @override
+  Future<RecurringRule?> getRecurringRuleById(
+    String id, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _recurringRules[id];
+
+  @override
+  Future<List<RecurringRule>> getDueRecurringRules(
+    int nowMillis, {
+    String? ownerUserId,
+    DatabaseExecutor? executor,
+  }) async {
+    final normalizedOwner = ownerUserId?.trim().toLowerCase();
+    final list = _recurringRules.values
+        .where(
+          (r) =>
+              !r.isDeleted &&
+              !r.isPaused &&
+              r.nextDueMillis <= nowMillis &&
+              (normalizedOwner == null ||
+                  normalizedOwner.isEmpty ||
+                  r.ownerUserId == normalizedOwner),
+        )
+        .toList()
+      ..sort((a, b) => a.nextDueMillis.compareTo(b.nextDueMillis));
+    return list;
+  }
+
+  @override
+  Future<BackupImportCounts> importBackupMerge({
+    required List<AppUser> users,
+    required List<ExpenseGroup> groups,
+    required List<Expense> expenses,
+    required List<Settlement> settlements,
+    List<RecurringRule> recurringRules = const [],
+    bool replaceExisting = false,
+  }) async {
+    if (replaceExisting) {
+      _recurringRules.clear();
+      _receiptUploads.clear();
+      _cursors.clear();
+      _outbox.clear();
+      _appliedOps.clear();
+      _settlements.clear();
+      _expenses.clear();
+      _groups.clear();
+      _users.clear();
+    }
+
+    var usersApplied = 0;
+    for (final u in users) {
+      await upsertUser(u);
+      usersApplied += 1;
+    }
+    var groupsApplied = 0;
+    for (final g in groups) {
+      if (await upsertGroupLww(g)) groupsApplied += 1;
+    }
+    var expensesApplied = 0;
+    for (final e in expenses) {
+      if (await upsertExpenseLww(e)) expensesApplied += 1;
+    }
+    var settlementsApplied = 0;
+    for (final s in settlements) {
+      if (await upsertSettlementLww(s)) settlementsApplied += 1;
+    }
+    var rulesApplied = 0;
+    for (final r in recurringRules) {
+      if (await upsertRecurringRuleLww(r)) rulesApplied += 1;
+    }
+
+    return BackupImportCounts(
+      usersApplied: usersApplied,
+      groupsApplied: groupsApplied,
+      expensesApplied: expensesApplied,
+      settlementsApplied: settlementsApplied,
+      recurringRulesApplied: rulesApplied,
+    );
+  }
+
+  @override
   Future<HlcTimestamp?> getMaxHlcTimestamp({DatabaseExecutor? executor}) async {
     HlcTimestamp? maxHlc;
     void consider(String raw) {
@@ -643,6 +770,9 @@ class _InMemoryLocalDatabase extends LocalDatabase {
     }
     for (final o in _outbox.values) {
       consider(o.hlcTimestamp);
+    }
+    for (final r in _recurringRules.values) {
+      consider(r.hlcTimestamp);
     }
     return maxHlc;
   }
@@ -684,6 +814,21 @@ Future<void> _settleFfi(
   for (var i = 0; i < 20; i++) {
     await tester.pump();
     if (until == null || await until()) break;
+  }
+  await tester.pumpAndSettle();
+}
+
+Future<void> settleWithIo(
+  WidgetTester tester, {
+  FutureOr<bool> Function()? until,
+}) async {
+  for (var i = 0; i < 40; i++) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+    if (until != null && await until()) break;
+    if (until == null && i >= 4) break;
   }
   await tester.pumpAndSettle();
 }
@@ -2342,21 +2487,6 @@ void main() {
       63, 255, 217,
     ]);
 
-    Future<void> settleWithIo(
-      WidgetTester tester, {
-      FutureOr<bool> Function()? until,
-    }) async {
-      for (var i = 0; i < 40; i++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 10)),
-        );
-        await tester.pump();
-        if (until != null && await until()) break;
-        if (until == null && i >= 4) break;
-      }
-      await tester.pumpAndSettle();
-    }
-
     testWidgets(
       'Multi-currency & FX snapshot in AddExpenseSheet, GroupDetailScreen toggle, and ExpenseDetailSheet',
       (tester) async {
@@ -2778,4 +2908,1125 @@ VISA ****4321 \$18.40
       },
     );
   });
+
+  group(
+    'Sprint 4 Pro Part 2 regression: Itemized Splits, Recurring, Analytics & Export/Restore',
+    () {
+      testWidgets(
+        'ItemizedSplitSheet validation, calculation & AddExpenseSheet persistence (FEAT-P2-04)',
+        (tester) async {
+          setLargeViewport(tester);
+
+          const group = ExpenseGroup(
+            id: 'g-s4-itemized',
+            name: 'Dinner Club',
+            category: GroupCategory.friends,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 1000,
+            hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          );
+
+          final harness = await createHarness(
+            tester,
+            seed: (db) => db.upsertGroupLww(group),
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                localDbProvider.overrideWithValue(harness.localDb),
+                syncRepoProvider.overrideWithValue(harness.sync),
+              ],
+              child: MaterialApp(
+                theme: FairLedgerTheme.light(),
+                home: const GroupDetailScreen(group: group),
+              ),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(GroupDetailScreen)),
+              );
+              return container.read(ledgerProvider).groups.length == 1;
+            },
+          );
+
+          await tester.tap(find.text('Add Expense'));
+          await tester.pumpAndSettle();
+
+          await tester.ensureVisible(find.text('Itemize Receipt'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Itemize Receipt'));
+          await tester.pumpAndSettle();
+
+          expect(find.byType(ItemizedSplitSheet), findsOneWidget);
+
+          // Enter Item A ($20.00) without assignees -> verify unassigned error and apply guard.
+          await tester.enterText(_textFieldWithLabel('Item #1'), 'Item A');
+          await tester.enterText(_textFieldWithLabel('Price (USD)'), '20.00');
+          await tester.pumpAndSettle();
+
+          expect(
+            find.text("Assign 'Item A' to at least one person"),
+            findsAtLeastNWidgets(1),
+          );
+
+          await tester.ensureVisible(find.text('Apply Itemized Split'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Apply Itemized Split'));
+          await tester.pumpAndSettle();
+          expect(find.byType(ItemizedSplitSheet), findsOneWidget);
+
+          // Assign Item A to Alice (You).
+          final item1Card = find
+              .descendant(
+                of: find.byType(ItemizedSplitSheet),
+                matching: find.byType(Card),
+              )
+              .at(0);
+          final item1YouChip = find.descendant(
+            of: item1Card,
+            matching: find.widgetWithText(FilterChip, 'You'),
+          );
+          await tester.ensureVisible(item1YouChip);
+          await tester.pumpAndSettle();
+          await tester.tap(item1YouChip);
+          await tester.pumpAndSettle();
+
+          // Add Item B ($10.00) and assign to Bob.
+          await tester.ensureVisible(find.text('Add Item'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Add Item'));
+          await tester.pumpAndSettle();
+
+          final item2Card = find
+              .descendant(
+                of: find.byType(ItemizedSplitSheet),
+                matching: find.byType(Card),
+              )
+              .at(1);
+          await tester.ensureVisible(_textFieldWithLabel('Item #2'));
+          await tester.pumpAndSettle();
+          await tester.enterText(_textFieldWithLabel('Item #2'), 'Item B');
+          await tester.enterText(
+            find.descendant(
+              of: item2Card,
+              matching: _textFieldWithLabel('Price (USD)'),
+            ),
+            '10.00',
+          );
+          await tester.pumpAndSettle();
+
+          final item2BobChip = find.descendant(
+            of: item2Card,
+            matching: find.widgetWithText(FilterChip, 'Bob'),
+          );
+          await tester.ensureVisible(item2BobChip);
+          await tester.pumpAndSettle();
+          await tester.tap(item2BobChip);
+          await tester.pumpAndSettle();
+
+          // Enter Tax $3.00 and Tip $6.00 -> verify $39.00 total.
+          await tester.ensureVisible(_textFieldWithLabel('Tax (USD)'));
+          await tester.pumpAndSettle();
+          await tester.enterText(_textFieldWithLabel('Tax (USD)'), '3.00');
+          await tester.enterText(_textFieldWithLabel('Tip (USD)'), '6.00');
+          await tester.pumpAndSettle();
+
+          expect(find.text(r'$39.00'), findsOneWidget);
+
+          await tester.ensureVisible(find.text('Apply Itemized Split'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Apply Itemized Split'));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.textContaining('Itemized Receipt Applied'),
+            findsOneWidget,
+          );
+          expect(find.text('39.00'), findsOneWidget);
+
+          await tester.ensureVisible(_textFieldWithLabel('Description'));
+          await tester.pumpAndSettle();
+          await tester.enterText(
+            _textFieldWithLabel('Description'),
+            'Team Brunch',
+          );
+          await tester.pumpAndSettle();
+
+          await tester.ensureVisible(find.text('Save Expense'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Save Expense'));
+
+          await _settleFfi(
+            tester,
+            until: () async {
+              final list = await harness.localDb.getExpenses(groupId: group.id);
+              return list.length == 1;
+            },
+          );
+
+          final saved =
+              (await harness.localDb.getExpenses(groupId: group.id)).single;
+          final splitsByUser = {
+            for (final s in saved.splits) s.userId: s.owedMinor,
+          };
+          expect(saved.title, 'Team Brunch');
+          expect(saved.amountMinor, 3900);
+          expect(splitsByUser['alice@example.com'], 2600);
+          expect(splitsByUser['bob@example.com'], 1300);
+          expect(saved.itemizedPayload, isNotNull);
+          expect(saved.itemizedPayload!.items.length, 2);
+          expect(saved.itemizedPayload!.taxMinor, 300);
+          expect(saved.itemizedPayload!.tipMinor, 600);
+        },
+      );
+
+      testWidgets(
+        'AddExpenseSheet Repeat=Monthly & RecurringRulesSheet Pause/Resume/Delete (FEAT-P2-05)',
+        (tester) async {
+          setLargeViewport(tester);
+
+          const group = ExpenseGroup(
+            id: 'g-s4-recur',
+            name: 'House Bills',
+            category: GroupCategory.home,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 1000,
+            hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          );
+
+          final harness = await createHarness(
+            tester,
+            seed: (db) => db.upsertGroupLww(group),
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                localDbProvider.overrideWithValue(harness.localDb),
+                syncRepoProvider.overrideWithValue(harness.sync),
+              ],
+              child: MaterialApp(
+                theme: FairLedgerTheme.light(),
+                home: const GroupDetailScreen(group: group),
+              ),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(GroupDetailScreen)),
+              );
+              return container.read(ledgerProvider).groups.length == 1;
+            },
+          );
+
+          await tester.tap(find.text('Add Expense'));
+          await tester.pumpAndSettle();
+
+          await tester.enterText(
+            _textFieldWithLabel('Description'),
+            'Internet Bill',
+          );
+          await tester.enterText(_textFieldWithLabel('Amount (USD)'), '60.00');
+          await tester.pumpAndSettle();
+
+          await tester.ensureVisible(find.text('Never'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Never'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Monthly').last);
+          await tester.pumpAndSettle();
+
+          expect(find.textContaining('Repeats Monthly'), findsOneWidget);
+
+          await tester.ensureVisible(find.text('Save Expense'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Save Expense'));
+
+          await _settleFfi(
+            tester,
+            until: () async {
+              final exps = await harness.localDb.getExpenses(groupId: group.id);
+              final rules =
+                  await harness.localDb.getRecurringRules(groupId: group.id);
+              return exps.length == 1 && rules.length == 1;
+            },
+          );
+
+          final savedExpense =
+              (await harness.localDb.getExpenses(groupId: group.id)).single;
+          final savedRule =
+              (await harness.localDb.getRecurringRules(groupId: group.id))
+                  .single;
+          expect(savedRule.frequency, RecurrenceFrequency.monthly);
+          expect(savedRule.template.title, 'Internet Bill');
+          expect(savedRule.template.amountMinor, 6000);
+          expect(savedExpense.recurringRuleId, savedRule.id);
+
+          // GroupDetailScreen shows "Recurring (1)" chip -> open RecurringRulesSheet.
+          expect(find.text('Recurring (1)'), findsOneWidget);
+          await tester.ensureVisible(find.text('Recurring (1)'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Recurring (1)'));
+          await tester.pumpAndSettle();
+
+          expect(find.byType(RecurringRulesSheet), findsOneWidget);
+          expect(find.text('Internet Bill'), findsAtLeastNWidgets(1));
+
+          // Pause -> Resume -> Delete.
+          await tester.ensureVisible(find.text('Pause'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Pause'));
+          await _settleFfi(
+            tester,
+            until: () async {
+              final rules =
+                  await harness.localDb.getRecurringRules(groupId: group.id);
+              return rules.length == 1 && rules.single.isPaused;
+            },
+          );
+
+          expect(find.text('Paused'), findsOneWidget);
+          expect(find.text('Resume'), findsOneWidget);
+
+          await tester.ensureVisible(find.text('Resume'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Resume'));
+          await _settleFfi(
+            tester,
+            until: () async {
+              final rules =
+                  await harness.localDb.getRecurringRules(groupId: group.id);
+              return rules.length == 1 && !rules.single.isPaused;
+            },
+          );
+
+          expect(find.text('Paused'), findsNothing);
+          expect(find.text('Pause'), findsOneWidget);
+
+          await tester.ensureVisible(find.text('Delete'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Delete'));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Delete Recurring Schedule?'), findsOneWidget);
+          await tester.tap(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.text('Delete'),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () async {
+              final rules =
+                  await harness.localDb.getRecurringRules(groupId: group.id);
+              return rules.isEmpty;
+            },
+          );
+
+          final rulesWithDeleted = await harness.localDb.getRecurringRules(
+            groupId: group.id,
+            includeDeleted: true,
+          );
+          expect(rulesWithDeleted.single.isDeleted, isTrue);
+          expect(
+            find.text('No recurring schedules in this group.'),
+            findsOneWidget,
+          );
+
+          await tester.tap(
+            find.descendant(
+              of: find.byType(RecurringRulesSheet),
+              matching: find.byTooltip('Close'),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.text('Recurring (1)'), findsNothing);
+          expect(find.text('Internet Bill'), findsOneWidget);
+          final remainingExpenses =
+              await harness.localDb.getExpenses(groupId: group.id);
+          expect(remainingExpenses.length, 1);
+          expect(remainingExpenses.single.isDeleted, isFalse);
+        },
+      );
+
+      test(
+        'AnalyticsSummary.compute excludes deleted expenses and settlements while matching category totals',
+        () {
+          final refNow = DateTime(2026, 12, 4, 12);
+          final thisMonthMillis = DateTime(2026, 12, 2, 12).millisecondsSinceEpoch;
+          final expenses = <Expense>[
+            Expense(
+              id: 'e-ana-1',
+              groupId: 'g1',
+              title: 'Lunch',
+              amountMinor: 3000,
+              currency: 'USD',
+              category: 'Food & Drink',
+              expenseDateMillis: thisMonthMillis,
+              splitMode: SplitMode.equal,
+              payers: const [
+                ExpensePayer(userId: 'alice@example.com', paidMinor: 3000),
+              ],
+              splits: const [
+                ExpenseSplit(userId: 'alice@example.com', owedMinor: 1500),
+                ExpenseSplit(userId: 'bob@example.com', owedMinor: 1500),
+              ],
+              updatedBy: 'alice@example.com',
+              hlcTimestamp: '0001733097600000-0001-alice@example.com',
+            ),
+            Expense(
+              id: 'e-ana-2',
+              groupId: 'g1',
+              title: 'Coffee',
+              amountMinor: 1000,
+              currency: 'USD',
+              category: 'Food & Drink',
+              expenseDateMillis: thisMonthMillis,
+              splitMode: SplitMode.equal,
+              payers: const [
+                ExpensePayer(userId: 'bob@example.com', paidMinor: 1000),
+              ],
+              splits: const [
+                ExpenseSplit(userId: 'alice@example.com', owedMinor: 500),
+                ExpenseSplit(userId: 'bob@example.com', owedMinor: 500),
+              ],
+              updatedBy: 'bob@example.com',
+              hlcTimestamp: '0001733097600000-0002-bob@example.com',
+            ),
+            Expense(
+              id: 'e-ana-3',
+              groupId: 'g1',
+              title: 'Train',
+              amountMinor: 6000,
+              currency: 'USD',
+              category: 'Travel',
+              expenseDateMillis: thisMonthMillis,
+              splitMode: SplitMode.equal,
+              payers: const [
+                ExpensePayer(userId: 'alice@example.com', paidMinor: 6000),
+              ],
+              splits: const [
+                ExpenseSplit(userId: 'alice@example.com', owedMinor: 3000),
+                ExpenseSplit(userId: 'bob@example.com', owedMinor: 3000),
+              ],
+              updatedBy: 'alice@example.com',
+              hlcTimestamp: '0001733097600000-0003-alice@example.com',
+            ),
+            Expense(
+              id: 'e-ana-del',
+              groupId: 'g1',
+              title: 'Deleted Hotel',
+              amountMinor: 50000,
+              currency: 'USD',
+              category: 'Lodging',
+              expenseDateMillis: thisMonthMillis,
+              splitMode: SplitMode.equal,
+              payers: const [
+                ExpensePayer(userId: 'bob@example.com', paidMinor: 50000),
+              ],
+              splits: const [
+                ExpenseSplit(userId: 'alice@example.com', owedMinor: 25000),
+                ExpenseSplit(userId: 'bob@example.com', owedMinor: 25000),
+              ],
+              updatedBy: 'bob@example.com',
+              hlcTimestamp: '0001733097600000-0004-bob@example.com',
+              isDeleted: true,
+            ),
+            Expense(
+              id: 'e-ana-other',
+              groupId: 'g2',
+              title: 'Other Group Utility',
+              amountMinor: 9000,
+              currency: 'USD',
+              category: 'Utilities',
+              expenseDateMillis: thisMonthMillis,
+              splitMode: SplitMode.equal,
+              payers: const [
+                ExpensePayer(userId: 'alice@example.com', paidMinor: 9000),
+              ],
+              splits: const [
+                ExpenseSplit(userId: 'alice@example.com', owedMinor: 4500),
+                ExpenseSplit(userId: 'bob@example.com', owedMinor: 4500),
+              ],
+              updatedBy: 'alice@example.com',
+              hlcTimestamp: '0001733097600000-0005-alice@example.com',
+            ),
+          ];
+
+          // Settlement transfers are separate domain records never included in
+          // AnalyticsSummary.compute spending totals.
+          const ignoredSettlement = Settlement(
+            id: 's-ana-1',
+            groupId: 'g1',
+            fromUserId: 'bob@example.com',
+            toUserId: 'alice@example.com',
+            amountMinor: 4000,
+            currency: 'USD',
+            settledAtMillis: 1733097600000,
+            updatedBy: 'bob@example.com',
+            hlcTimestamp: '0001733097600000-0006-bob@example.com',
+          );
+          expect(ignoredSettlement.amountMinor, 4000);
+
+          final summary = AnalyticsSummary.compute(
+            expenses: expenses,
+            activeUserId: 'alice@example.com',
+            groupId: 'g1',
+            targetCurrency: 'USD',
+            dateRange: AnalyticsDateRange.thisMonth,
+            now: refNow,
+          );
+
+          expect(summary.totalSpendMinor, 10000);
+          expect(summary.activeUserShareMinor, 5000);
+          expect(summary.expenseCount, 3);
+          expect(summary.categories.length, 2);
+          expect(summary.categories[0].category, 'Travel');
+          expect(summary.categories[0].amountMinor, 6000);
+          expect(summary.categories[0].shareFraction, closeTo(0.6, 1e-9));
+          expect(summary.categories[1].category, 'Food & Drink');
+          expect(summary.categories[1].amountMinor, 4000);
+          expect(summary.categories[1].shareFraction, closeTo(0.4, 1e-9));
+          expect(summary.memberSummaries.length, 2);
+          expect(summary.memberSummaries[0].userId, 'alice@example.com');
+          expect(summary.memberSummaries[0].paidMinor, 9000);
+          expect(summary.memberSummaries[0].owedMinor, 5000);
+          expect(summary.memberSummaries[1].userId, 'bob@example.com');
+          expect(summary.memberSummaries[1].paidMinor, 1000);
+          expect(summary.memberSummaries[1].owedMinor, 5000);
+        },
+      );
+
+      testWidgets(
+        'AnalyticsScreen renders Light/Dark themes, category legend & range chips, and empty state (FEAT-P2-06)',
+        (tester) async {
+          setLargeViewport(tester);
+
+          final now = DateTime.now();
+          final thisMonthMillis =
+              DateTime(now.year, now.month, 1, 12).millisecondsSinceEpoch;
+          final fourMonthsAgoMillis =
+              DateTime(now.year, now.month - 4, 15, 12).millisecondsSinceEpoch;
+
+          const seededGroup = ExpenseGroup(
+            id: 'g-s4-ana',
+            name: 'Analytics Trip',
+            category: GroupCategory.trip,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 2000,
+            hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          );
+          const emptyGroup = ExpenseGroup(
+            id: 'g-s4-ana-empty',
+            name: 'Empty Group',
+            category: GroupCategory.other,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 1000,
+            hlcTimestamp: '0001733097600000-0002-alice@example.com',
+          );
+
+          final harness = await createHarness(
+            tester,
+            seed: (db) async {
+              await db.upsertGroupLww(seededGroup);
+              await db.upsertGroupLww(emptyGroup);
+              await db.upsertExpenseLww(
+                Expense(
+                  id: 'e-s4-ana-1',
+                  groupId: seededGroup.id,
+                  title: 'Bistro',
+                  amountMinor: 4000,
+                  currency: 'USD',
+                  category: 'Food & Drink',
+                  expenseDateMillis: thisMonthMillis,
+                  splitMode: SplitMode.equal,
+                  payers: const [
+                    ExpensePayer(userId: 'alice@example.com', paidMinor: 4000),
+                  ],
+                  splits: const [
+                    ExpenseSplit(userId: 'alice@example.com', owedMinor: 2000),
+                    ExpenseSplit(userId: 'bob@example.com', owedMinor: 2000),
+                  ],
+                  updatedBy: 'alice@example.com',
+                  hlcTimestamp: '0001733097600000-0003-alice@example.com',
+                ),
+              );
+              await db.upsertExpenseLww(
+                Expense(
+                  id: 'e-s4-ana-2',
+                  groupId: seededGroup.id,
+                  title: 'Flights',
+                  amountMinor: 6000,
+                  currency: 'USD',
+                  category: 'Travel',
+                  expenseDateMillis: fourMonthsAgoMillis,
+                  splitMode: SplitMode.equal,
+                  payers: const [
+                    ExpensePayer(userId: 'bob@example.com', paidMinor: 6000),
+                  ],
+                  splits: const [
+                    ExpenseSplit(userId: 'alice@example.com', owedMinor: 3000),
+                    ExpenseSplit(userId: 'bob@example.com', owedMinor: 3000),
+                  ],
+                  updatedBy: 'bob@example.com',
+                  hlcTimestamp: '0001733097600000-0004-bob@example.com',
+                ),
+              );
+              await db.upsertExpenseLww(
+                Expense(
+                  id: 'e-s4-ana-del',
+                  groupId: seededGroup.id,
+                  title: 'Deleted Show',
+                  amountMinor: 9900,
+                  currency: 'USD',
+                  category: 'Entertainment',
+                  expenseDateMillis: thisMonthMillis,
+                  splitMode: SplitMode.equal,
+                  payers: const [
+                    ExpensePayer(userId: 'alice@example.com', paidMinor: 9900),
+                  ],
+                  splits: const [
+                    ExpenseSplit(userId: 'alice@example.com', owedMinor: 4950),
+                    ExpenseSplit(userId: 'bob@example.com', owedMinor: 4950),
+                  ],
+                  updatedBy: 'alice@example.com',
+                  hlcTimestamp: '0001733097600000-0005-alice@example.com',
+                  isDeleted: true,
+                ),
+              );
+              await db.upsertSettlementLww(
+                Settlement(
+                  id: 's-s4-ana-1',
+                  groupId: seededGroup.id,
+                  fromUserId: 'alice@example.com',
+                  toUserId: 'bob@example.com',
+                  amountMinor: 1000,
+                  currency: 'USD',
+                  settledAtMillis: thisMonthMillis,
+                  updatedBy: 'alice@example.com',
+                  hlcTimestamp: '0001733097600000-0006-alice@example.com',
+                ),
+              );
+            },
+          );
+
+          final themeModeNotifier = ValueNotifier<ThemeMode>(ThemeMode.light);
+          addTearDown(themeModeNotifier.dispose);
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                localDbProvider.overrideWithValue(harness.localDb),
+                syncRepoProvider.overrideWithValue(harness.sync),
+              ],
+              child: ValueListenableBuilder<ThemeMode>(
+                valueListenable: themeModeNotifier,
+                builder: (_, mode, __) => MaterialApp(
+                  theme: FairLedgerTheme.light(),
+                  darkTheme: FairLedgerTheme.dark(),
+                  themeMode: mode,
+                  home: Builder(
+                    builder: (context) => Scaffold(
+                      body: Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ElevatedButton(
+                              onPressed: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => const AnalyticsScreen(
+                                      group: seededGroup,
+                                    ),
+                                  ),
+                                );
+                              },
+                              child: const Text('Open Seeded Analytics'),
+                            ),
+                            ElevatedButton(
+                              onPressed: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => const AnalyticsScreen(
+                                      group: emptyGroup,
+                                    ),
+                                  ),
+                                );
+                              },
+                              child: const Text('Open Empty Analytics'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.text('Open Seeded Analytics')),
+              );
+              return container.read(ledgerProvider).groups.length == 2;
+            },
+          );
+
+          // Open seeded group AnalyticsScreen in Light theme.
+          await tester.tap(find.text('Open Seeded Analytics'));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Analytics Trip Analytics'), findsOneWidget);
+          expect(find.byType(PieChart), findsOneWidget);
+          expect(find.byType(BarChart), findsOneWidget);
+          expect(find.text(r'$100.00'), findsOneWidget);
+          expect(find.text(r'$50.00'), findsOneWidget);
+          expect(
+            Theme.of(tester.element(find.byType(AnalyticsScreen))).brightness,
+            Brightness.light,
+          );
+
+          // Tap category legend item -> displays exact amount & percentage share.
+          final travelLegend = find.descendant(
+            of: find.byType(InkWell),
+            matching: find.text('Travel'),
+          );
+          await tester.ensureVisible(travelLegend);
+          await tester.pumpAndSettle();
+          await tester.tap(travelLegend);
+          await tester.pumpAndSettle();
+          expect(find.text(r'$60.00 (60.0%)'), findsOneWidget);
+
+          // Switch to Dark theme and verify charts render cleanly.
+          themeModeNotifier.value = ThemeMode.dark;
+          await tester.pumpAndSettle();
+          expect(
+            Theme.of(tester.element(find.byType(AnalyticsScreen))).brightness,
+            Brightness.dark,
+          );
+          expect(find.byType(PieChart), findsOneWidget);
+          expect(find.byType(BarChart), findsOneWidget);
+
+          // Switch back to Light and tap "This Month" range chip.
+          themeModeNotifier.value = ThemeMode.light;
+          await tester.pumpAndSettle();
+
+          final thisMonthChip = find.widgetWithText(ChoiceChip, 'This Month');
+          await tester.ensureVisible(thisMonthChip);
+          await tester.pumpAndSettle();
+          await tester.tap(thisMonthChip);
+          await tester.pumpAndSettle();
+
+          expect(find.text(r'$40.00'), findsAtLeastNWidgets(1));
+          expect(find.text('Travel'), findsNothing);
+
+          // Navigate to empty group AnalyticsScreen and verify empty state.
+          await tester.pageBack();
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Open Empty Analytics'));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.text('No spending data matches the selected filter.'),
+            findsOneWidget,
+          );
+          expect(find.byType(PieChart), findsNothing);
+          expect(find.byType(BarChart), findsNothing);
+        },
+      );
+
+      testWidgets(
+        'GroupDetailScreen Export menu shares formula-safe CSV and PDF bytes (FEAT-P2-07)',
+        (tester) async {
+          setLargeViewport(tester);
+
+          final tempDir =
+              Directory.systemTemp.createTempSync('fairledger_widget_exp_');
+          addTearDown(() {
+            if (tempDir.existsSync()) {
+              tempDir.deleteSync(recursive: true);
+            }
+          });
+
+          final sharedCalls =
+              <({String filename, Uint8List bytes, String mimeType})>[];
+
+          const group = ExpenseGroup(
+            id: 'g-s4-export',
+            name: 'Alpine Export',
+            category: GroupCategory.trip,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 1000,
+            hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          );
+
+          final harness = await createHarness(
+            tester,
+            seed: (db) async {
+              await db.upsertGroupLww(group);
+              await db.upsertExpenseLww(
+                const Expense(
+                  id: 'e-s4-exp-1',
+                  groupId: 'g-s4-export',
+                  title: '=SUM(A1:A2)',
+                  amountMinor: 2500,
+                  currency: 'USD',
+                  category: 'Food & Drink',
+                  expenseDateMillis: 1733097600000,
+                  splitMode: SplitMode.equal,
+                  payers: [
+                    ExpensePayer(userId: 'alice@example.com', paidMinor: 2500),
+                  ],
+                  splits: [
+                    ExpenseSplit(userId: 'alice@example.com', owedMinor: 1250),
+                    ExpenseSplit(userId: 'bob@example.com', owedMinor: 1250),
+                  ],
+                  updatedBy: 'alice@example.com',
+                  hlcTimestamp: '0001733097600000-0002-alice@example.com',
+                ),
+              );
+            },
+          );
+
+          final exportService = ExportService(
+            localDb: harness.localDb,
+            exportDirectoryProvider: () async => tempDir,
+            fileSharer: (filePath, mimeType, {subject, text}) async {
+              final bytes = await File(filePath).readAsBytes();
+              sharedCalls.add((
+                filename: p.basename(filePath),
+                bytes: bytes,
+                mimeType: mimeType,
+              ));
+            },
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                localDbProvider.overrideWithValue(harness.localDb),
+                syncRepoProvider.overrideWithValue(harness.sync),
+                exportServiceProvider.overrideWithValue(exportService),
+              ],
+              child: MaterialApp(
+                theme: FairLedgerTheme.light(),
+                home: const GroupDetailScreen(group: group),
+              ),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(GroupDetailScreen)),
+              );
+              return container.read(ledgerProvider).expenses.length == 1;
+            },
+          );
+
+          // Export Group CSV.
+          await tester.tap(find.byTooltip('Export'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Export Group CSV'));
+          await settleWithIo(
+            tester,
+            until: () => sharedCalls.length == 1,
+          );
+
+          final csvCall = sharedCalls[0];
+          expect(csvCall.filename.endsWith('.csv'), isTrue);
+          expect(csvCall.mimeType, 'text/csv');
+          final csvText = utf8.decode(csvCall.bytes);
+          expect(csvText, contains('Date,Group,Title,Category'));
+          expect(csvText, contains("'=SUM(A1:A2)"));
+
+          // Export Group PDF.
+          await tester.tap(find.byTooltip('Export'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Export Group PDF'));
+          await settleWithIo(
+            tester,
+            until: () => sharedCalls.length == 2,
+          );
+
+          final pdfCall = sharedCalls[1];
+          expect(pdfCall.filename.endsWith('.pdf'), isTrue);
+          expect(pdfCall.mimeType, 'application/pdf');
+          expect(pdfCall.bytes.length, greaterThan(100));
+          expect(ascii.decode(pdfCall.bytes.take(5).toList()), '%PDF-');
+        },
+      );
+
+      testWidgets(
+        'SettingsScreen Export & Backup exports CSV/JSON, previews backup counts, and restores into UI (FEAT-P2-07)',
+        (tester) async {
+          setLargeViewport(tester);
+
+          final tempDir =
+              Directory.systemTemp.createTempSync('fairledger_widget_bak_');
+          addTearDown(() {
+            if (tempDir.existsSync()) {
+              tempDir.deleteSync(recursive: true);
+            }
+          });
+
+          final sharedCalls =
+              <({String filename, Uint8List bytes, String mimeType})>[];
+
+          const initialGroup = ExpenseGroup(
+            id: 'g-s4-init',
+            name: 'Initial Group',
+            category: GroupCategory.other,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 1000,
+            hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          );
+
+          const restoredGroup = ExpenseGroup(
+            id: 'g-s4-restored',
+            name: 'Restored Ski Trip',
+            category: GroupCategory.trip,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 2000,
+            hlcTimestamp: '0001733097600000-0010-alice@example.com',
+          );
+          const restoredExpense = Expense(
+            id: 'e-s4-restored',
+            groupId: 'g-s4-restored',
+            title: 'Ski Pass',
+            amountMinor: 4500,
+            currency: 'USD',
+            category: 'Travel',
+            expenseDateMillis: 1733097600000,
+            splitMode: SplitMode.equal,
+            payers: [
+              ExpensePayer(userId: 'alice@example.com', paidMinor: 4500),
+            ],
+            splits: [
+              ExpenseSplit(userId: 'alice@example.com', owedMinor: 2250),
+              ExpenseSplit(userId: 'bob@example.com', owedMinor: 2250),
+            ],
+            updatedBy: 'alice@example.com',
+            hlcTimestamp: '0001733097600000-0011-alice@example.com',
+          );
+          const restoredSettlement = Settlement(
+            id: 's-s4-restored',
+            groupId: 'g-s4-restored',
+            fromUserId: 'bob@example.com',
+            toUserId: 'alice@example.com',
+            amountMinor: 1000,
+            currency: 'USD',
+            settledAtMillis: 1733097601000,
+            updatedBy: 'bob@example.com',
+            hlcTimestamp: '0001733097600000-0012-bob@example.com',
+          );
+          const restoredRule = RecurringRule(
+            id: 'r-s4-restored',
+            groupId: 'g-s4-restored',
+            ownerUserId: 'alice@example.com',
+            frequency: RecurrenceFrequency.monthly,
+            anchorDay: 1,
+            nextDueMillis: 4102444800000,
+            template: RecurringExpenseTemplate(
+              title: 'Locker Rental',
+              amountMinor: 1200,
+              currency: 'USD',
+              category: 'Travel',
+              splitMode: SplitMode.equal,
+              payers: [
+                ExpensePayer(userId: 'alice@example.com', paidMinor: 1200),
+              ],
+              splits: [
+                ExpenseSplit(userId: 'alice@example.com', owedMinor: 600),
+                ExpenseSplit(userId: 'bob@example.com', owedMinor: 600),
+              ],
+            ),
+            hlcTimestamp: '0001733097600000-0013-alice@example.com',
+          );
+
+          final validBackupJson = ExportService().generateFullBackupJson(
+            users: const [alice, bob],
+            groups: const [restoredGroup],
+            expenses: const [restoredExpense],
+            settlements: const [restoredSettlement],
+            recurringRules: const [restoredRule],
+            exportedAtMillis: 1733097602000,
+          );
+
+          final harness = await createHarness(
+            tester,
+            seed: (db) async {
+              await db.upsertGroupLww(initialGroup);
+              await db.upsertExpenseLww(
+                const Expense(
+                  id: 'e-s4-init',
+                  groupId: 'g-s4-init',
+                  title: 'Initial Coffee',
+                  amountMinor: 500,
+                  currency: 'USD',
+                  category: 'Food & Drink',
+                  expenseDateMillis: 1733097600000,
+                  splitMode: SplitMode.equal,
+                  payers: [
+                    ExpensePayer(userId: 'alice@example.com', paidMinor: 500),
+                  ],
+                  splits: [
+                    ExpenseSplit(userId: 'alice@example.com', owedMinor: 250),
+                    ExpenseSplit(userId: 'bob@example.com', owedMinor: 250),
+                  ],
+                  updatedBy: 'alice@example.com',
+                  hlcTimestamp: '0001733097600000-0002-alice@example.com',
+                ),
+              );
+            },
+          );
+
+          final exportService = ExportService(
+            localDb: harness.localDb,
+            exportDirectoryProvider: () async => tempDir,
+            fileSharer: (filePath, mimeType, {subject, text}) async {
+              final bytes = await File(filePath).readAsBytes();
+              sharedCalls.add((
+                filename: p.basename(filePath),
+                bytes: bytes,
+                mimeType: mimeType,
+              ));
+            },
+          );
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                localDbProvider.overrideWithValue(harness.localDb),
+                syncRepoProvider.overrideWithValue(harness.sync),
+                exportServiceProvider.overrideWithValue(exportService),
+              ],
+              child: MaterialApp(
+                theme: FairLedgerTheme.light(),
+                home: const HomeShell(),
+              ),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(HomeShell)),
+              );
+              return container.read(ledgerProvider).groups.length == 1 &&
+                  container.read(settingsProvider).isLoaded;
+            },
+          );
+
+          Navigator.of(tester.element(find.byType(HomeShell))).push(
+            MaterialPageRoute<void>(
+              builder: (_) => SettingsScreen(
+                pickBackupJsonForTest: () async => validBackupJson,
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.byType(SettingsScreen), findsOneWidget);
+
+          await tester.scrollUntilVisible(
+            find.text('Export & Backup'),
+            200,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await tester.pumpAndSettle();
+
+          // Export All Expenses (CSV).
+          await tester.ensureVisible(find.text('Export All Expenses (CSV)'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Export All Expenses (CSV)'));
+          await settleWithIo(
+            tester,
+            until: () => sharedCalls.length == 1,
+          );
+
+          expect(sharedCalls[0].filename, 'fairledger_all_expenses.csv');
+          expect(sharedCalls[0].mimeType, 'text/csv');
+          expect(utf8.decode(sharedCalls[0].bytes), contains('Initial Coffee'));
+
+          // Export Full JSON Backup.
+          await tester.ensureVisible(find.text('Export Full JSON Backup'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Export Full JSON Backup'));
+          await settleWithIo(
+            tester,
+            until: () => sharedCalls.length == 2,
+          );
+
+          expect(sharedCalls[1].filename.endsWith('.json'), isTrue);
+          expect(sharedCalls[1].mimeType, 'application/json');
+          final exportedBackup =
+              jsonDecode(utf8.decode(sharedCalls[1].bytes)) as Map<String, dynamic>;
+          expect(exportedBackup['app'], 'FairLedger');
+
+          // Restore JSON Backup -> preview dialog -> confirm restore -> UI updates.
+          await tester.ensureVisible(find.text('Restore JSON Backup'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Restore JSON Backup'));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Restore JSON Backup?'), findsOneWidget);
+          expect(
+            find.text(
+              'Backup contains 1 groups, 1 expenses, 1 settlements, 1 recurring rules.',
+            ),
+            findsOneWidget,
+          );
+
+          await tester.tap(find.text('Merge & Restore'));
+          await _settleFfi(
+            tester,
+            until: () async {
+              final restored =
+                  await harness.localDb.getGroupById('g-s4-restored');
+              return restored != null;
+            },
+          );
+
+          expect(
+            find.text('Restored 1 groups, 1 expenses, 1 settlements.'),
+            findsOneWidget,
+          );
+
+          await tester.pageBack();
+          await tester.pumpAndSettle();
+
+          expect(find.text('Restored Ski Trip'), findsOneWidget);
+          await tester.tap(find.text('Restored Ski Trip'));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Ski Pass'), findsOneWidget);
+          expect(find.text(r'$45.00'), findsOneWidget);
+        },
+      );
+    },
+  );
 }

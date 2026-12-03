@@ -8,8 +8,10 @@ import '../domain/models.dart';
 import '../domain/money.dart';
 import '../state/ledger_providers.dart';
 import 'add_expense_sheet.dart';
+import 'analytics_screen.dart';
 import 'display_name_helper.dart';
 import 'expense_detail_sheet.dart';
+import 'recurring_rules_sheet.dart';
 import 'settle_up_sheet.dart';
 
 class GroupDetailScreen extends ConsumerStatefulWidget {
@@ -29,6 +31,7 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
   String _selectedCategory = 'All';
   DateRangePreset _datePreset = DateRangePreset.all;
   bool _convertToDefaultCurrency = false;
+  bool _isExporting = false;
 
   @override
   void dispose() {
@@ -187,6 +190,8 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
       (g) => g.id == widget.group.id,
       orElse: () => widget.group,
     );
+    final groupRecurringRules =
+        ref.watch(groupRecurringRulesProvider(liveGroup.id));
 
     final groupExpenses = state.expenses
         .where((e) => e.groupId == liveGroup.id && !e.isDeleted)
@@ -272,6 +277,17 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
               },
             ),
           IconButton(
+            tooltip: 'Analytics',
+            icon: const Icon(Icons.bar_chart),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => AnalyticsScreen(group: liveGroup),
+                ),
+              );
+            },
+          ),
+          IconButton(
             tooltip: 'Invite Member via Google Drive',
             icon: const Icon(Icons.person_add_outlined),
             onPressed: () => _showInviteDialog(context, liveGroup),
@@ -280,6 +296,36 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
             tooltip: 'Group Settings',
             icon: const Icon(Icons.settings_outlined),
             onPressed: () => _showGroupSettingsDialog(context, liveGroup),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Export',
+            enabled: !_isExporting,
+            icon: _isExporting
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.more_vert),
+            onSelected: (value) => _handleExportSelection(liveGroup, value),
+            itemBuilder: (ctx) => const [
+              PopupMenuItem<String>(
+                value: 'csv',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.table_chart_outlined),
+                  title: Text('Export Group CSV'),
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'pdf',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.picture_as_pdf_outlined),
+                  title: Text('Export Group PDF'),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -297,6 +343,23 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 88),
         children: [
+          if (groupRecurringRules.isNotEmpty) ...[
+            Align(
+              alignment: Alignment.centerLeft,
+              child: ActionChip(
+                avatar: const Icon(Icons.repeat, size: 18),
+                label: Text('Recurring (${groupRecurringRules.length})'),
+                onPressed: () {
+                  showModalBottomSheet<void>(
+                    context: context,
+                    isScrollControlled: true,
+                    builder: (_) => RecurringRulesSheet(group: liveGroup),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -631,6 +694,39 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
         hostMessenger: ScaffoldMessenger.of(context),
       ),
     );
+  }
+
+  Future<void> _handleExportSelection(
+    ExpenseGroup liveGroup,
+    String choice,
+  ) async {
+    if (_isExporting) return;
+    setState(() => _isExporting = true);
+    try {
+      final notifier = ref.read(ledgerProvider.notifier);
+      if (choice == 'csv') {
+        await notifier.exportGroupCsv(liveGroup.id);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Exported ${liveGroup.name} CSV')),
+        );
+      } else if (choice == 'pdf') {
+        await notifier.exportGroupPdf(liveGroup);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Exported ${liveGroup.name} PDF report')),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Export failed: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isExporting = false);
+      }
+    }
   }
 }
 

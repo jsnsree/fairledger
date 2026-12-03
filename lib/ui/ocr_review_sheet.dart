@@ -11,11 +11,19 @@ class OcrReviewResult {
     this.title,
     this.grandTotalMinor,
     this.receiptDate,
+    this.lineItems = const [],
+    this.taxMinor,
+    this.tipMinor,
+    this.subtotalMinor,
   });
 
   final String? title;
   final int? grandTotalMinor;
   final DateTime? receiptDate;
+  final List<OcrLineItem> lineItems;
+  final int? taxMinor;
+  final int? tipMinor;
+  final int? subtotalMinor;
 }
 
 /// Human-in-the-loop modal sheet for reviewing and editing on-device OCR fields
@@ -121,6 +129,10 @@ class _OcrReviewSheetState extends State<OcrReviewSheet> {
         title: trimmedTitle.isEmpty ? null : trimmedTitle,
         grandTotalMinor: parsedTotalMinor,
         receiptDate: _selectedDate,
+        lineItems: widget.draft.lineItems,
+        taxMinor: widget.draft.taxMinor,
+        tipMinor: widget.draft.tipMinor,
+        subtotalMinor: widget.draft.subtotalMinor,
       ),
     );
   }

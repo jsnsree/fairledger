@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 
 import '../domain/hlc.dart';
 import '../domain/models.dart';
+import 'recurring_expense_engine.dart';
 import 'sync_repository.dart';
 
 /// Deterministic UUID v5 namespace for canonical 1-on-1 direct ledgers (ADR-002).
@@ -112,6 +113,22 @@ class LocalMeRecordCounts {
       outboxCount > 0;
 
   int get total => groupCount + expenseCount + settlementCount + outboxCount;
+}
+
+class BackupImportCounts {
+  const BackupImportCounts({
+    this.usersApplied = 0,
+    this.groupsApplied = 0,
+    this.expensesApplied = 0,
+    this.settlementsApplied = 0,
+    this.recurringRulesApplied = 0,
+  });
+
+  final int usersApplied;
+  final int groupsApplied;
+  final int expensesApplied;
+  final int settlementsApplied;
+  final int recurringRulesApplied;
 }
 
 /// Offline-first SQLite persistence layer for FairLedger.
@@ -633,6 +650,20 @@ class LocalDatabase {
     return rows.map(_rowToExpense).toList();
   }
 
+  Future<Expense?> getExpenseById(
+    String expenseId, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'expenses',
+      where: 'id = ?',
+      whereArgs: [expenseId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : _rowToExpense(rows.first);
+  }
+
   Map<String, Object?> _settlementToRow(Settlement settlement) => {
         'id': settlement.id,
         'group_id': settlement.groupId,
@@ -1099,6 +1130,204 @@ class LocalDatabase {
       limit: 1,
     );
     return rows.isEmpty ? null : _rowToReceiptUpload(rows.first);
+  }
+
+  // --- Recurring Rules DAO (SQLite v3, ADR-007) ---
+
+  Map<String, Object?> _recurringRuleToRow(RecurringRule rule) => {
+        'id': rule.id,
+        'group_id': rule.groupId,
+        'owner_user_id': rule.ownerUserId,
+        'frequency': rule.frequency.name,
+        'anchor_day': rule.anchorDay,
+        'next_due_millis': rule.nextDueMillis,
+        'end_millis': rule.endMillis,
+        'occurrence_index': rule.occurrenceIndex,
+        'template_json': jsonEncode(rule.template.toJson()),
+        'is_paused': rule.isPaused ? 1 : 0,
+        'is_deleted': rule.isDeleted ? 1 : 0,
+        'hlc_timestamp': rule.hlcTimestamp,
+      };
+
+  RecurringRule _rowToRecurringRule(Map<String, Object?> r) {
+    final decodedTemplate =
+        jsonDecode(r['template_json'] as String) as Map<String, dynamic>;
+    return RecurringRule(
+      id: r['id'] as String,
+      groupId: r['group_id'] as String,
+      ownerUserId: r['owner_user_id'] as String,
+      frequency: RecurrenceFrequency.values.byName(r['frequency'] as String),
+      anchorDay: r['anchor_day'] as int,
+      nextDueMillis: r['next_due_millis'] as int,
+      endMillis: r['end_millis'] as int?,
+      occurrenceIndex: (r['occurrence_index'] as int?) ?? 0,
+      template: RecurringExpenseTemplate.fromJson(decodedTemplate),
+      isPaused: ((r['is_paused'] as int?) ?? 0) == 1,
+      isDeleted: ((r['is_deleted'] as int?) ?? 0) == 1,
+      hlcTimestamp: r['hlc_timestamp'] as String,
+    );
+  }
+
+  Future<bool> upsertRecurringRuleLww(
+    RecurringRule rule, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final existing = await exec.query(
+      'recurring_rules',
+      columns: ['hlc_timestamp'],
+      where: 'id = ?',
+      whereArgs: [rule.id],
+    );
+    if (existing.isNotEmpty) {
+      final currentHlc =
+          HlcTimestamp.parse(existing.first['hlc_timestamp'] as String);
+      final incomingHlc = HlcTimestamp.parse(rule.hlcTimestamp);
+      if (incomingHlc.compareTo(currentHlc) <= 0) return false;
+    }
+
+    await exec.insert(
+      'recurring_rules',
+      _recurringRuleToRow(rule),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    return true;
+  }
+
+  Future<List<RecurringRule>> getRecurringRules({
+    String? groupId,
+    bool includeDeleted = false,
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final clauses = <String>[];
+    final args = <Object?>[];
+    if (groupId != null) {
+      clauses.add('group_id = ?');
+      args.add(groupId);
+    }
+    if (!includeDeleted) {
+      clauses.add('is_deleted = 0');
+    }
+    final rows = await exec.query(
+      'recurring_rules',
+      where: clauses.isEmpty ? null : clauses.join(' AND '),
+      whereArgs: args.isEmpty ? null : args,
+      orderBy: 'next_due_millis ASC',
+    );
+    return rows.map(_rowToRecurringRule).toList();
+  }
+
+  Future<RecurringRule?> getRecurringRuleById(
+    String id, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'recurring_rules',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : _rowToRecurringRule(rows.first);
+  }
+
+  Future<List<RecurringRule>> getDueRecurringRules(
+    int nowMillis, {
+    String? ownerUserId,
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final clauses = <String>[
+      'is_deleted = 0',
+      'is_paused = 0',
+      'next_due_millis <= ?',
+    ];
+    final args = <Object?>[nowMillis];
+    if (ownerUserId != null && ownerUserId.trim().isNotEmpty) {
+      clauses.add('owner_user_id = ?');
+      args.add(ownerUserId.trim().toLowerCase());
+    }
+    final rows = await exec.query(
+      'recurring_rules',
+      where: clauses.join(' AND '),
+      whereArgs: args,
+      orderBy: 'next_due_millis ASC',
+    );
+    return rows.map(_rowToRecurringRule).toList();
+  }
+
+  /// Atomically merges a validated FairLedger JSON backup into SQLite using HLC LWW
+  /// (or replaces local ledger state when [replaceExisting] is true).
+  Future<BackupImportCounts> importBackupMerge({
+    required List<AppUser> users,
+    required List<ExpenseGroup> groups,
+    required List<Expense> expenses,
+    required List<Settlement> settlements,
+    List<RecurringRule> recurringRules = const [],
+    bool replaceExisting = false,
+  }) async {
+    return runInTransaction((txn) async {
+      if (replaceExisting) {
+        if (await _tableExists(txn, 'recurring_rules')) {
+          await txn.delete('recurring_rules');
+        }
+        if (await _tableExists(txn, 'receipt_upload_queue')) {
+          await txn.delete('receipt_upload_queue');
+        }
+        if (await _tableExists(txn, 'sync_cursors')) {
+          await txn.delete('sync_cursors');
+        }
+        await txn.delete('sync_outbox');
+        await txn.delete('applied_ops');
+        await txn.delete('settlements');
+        await txn.delete('expenses');
+        await txn.delete('groups');
+        await txn.delete('users');
+      }
+
+      var usersApplied = 0;
+      for (final user in users) {
+        await upsertUser(user, executor: txn);
+        usersApplied += 1;
+      }
+
+      var groupsApplied = 0;
+      for (final group in groups) {
+        if (await upsertGroupLww(group, executor: txn)) {
+          groupsApplied += 1;
+        }
+      }
+
+      var expensesApplied = 0;
+      for (final expense in expenses) {
+        if (await upsertExpenseLww(expense, executor: txn)) {
+          expensesApplied += 1;
+        }
+      }
+
+      var settlementsApplied = 0;
+      for (final settlement in settlements) {
+        if (await upsertSettlementLww(settlement, executor: txn)) {
+          settlementsApplied += 1;
+        }
+      }
+
+      var rulesApplied = 0;
+      for (final rule in recurringRules) {
+        if (await upsertRecurringRuleLww(rule, executor: txn)) {
+          rulesApplied += 1;
+        }
+      }
+
+      return BackupImportCounts(
+        usersApplied: usersApplied,
+        groupsApplied: groupsApplied,
+        expensesApplied: expensesApplied,
+        settlementsApplied: settlementsApplied,
+        recurringRulesApplied: rulesApplied,
+      );
+    });
   }
 
   /// Returns the maximum valid [HlcTimestamp] across persisted tables.

@@ -10,6 +10,7 @@ import '../domain/models.dart';
 import '../domain/money.dart';
 import '../state/ledger_providers.dart';
 import '../state/settings_provider.dart';
+import 'analytics_screen.dart';
 import 'display_name_helper.dart';
 import 'drive_picker_sheet.dart';
 import 'friend_detail_screen.dart';
@@ -168,6 +169,17 @@ class _HomeShellState extends ConsumerState<HomeShell> {
               ),
               onPressed: () => ref.read(ledgerProvider.notifier).syncNow(),
             ),
+          IconButton(
+            tooltip: 'Spending Analytics',
+            icon: const Icon(Icons.bar_chart),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const AnalyticsScreen(),
+                ),
+              );
+            },
+          ),
           IconButton(
             tooltip: 'Settings',
             icon: const Icon(Icons.settings_outlined),

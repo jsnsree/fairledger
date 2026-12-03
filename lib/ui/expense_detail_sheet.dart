@@ -159,6 +159,113 @@ class ExpenseDetailSheet extends ConsumerWidget {
     );
   }
 
+  Widget _buildRecurringNoteCard(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            Icon(Icons.repeat, size: 18, color: scheme.primary),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Generated automatically from recurring schedule',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w500,
+                    ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildItemizedSummaryCard(
+    BuildContext context,
+    LedgerState state,
+    Expense liveExpense,
+    ItemizedReceiptPayload payload,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final extras = <String>[
+      if (payload.taxMinor > 0)
+        'Tax ${Money(minorUnits: payload.taxMinor, currency: liveExpense.currency).format()}',
+      if (payload.tipMinor > 0)
+        'Tip ${Money(minorUnits: payload.tipMinor, currency: liveExpense.currency).format()}',
+      if (payload.discountMinor > 0)
+        'Discount -${Money(minorUnits: payload.discountMinor, currency: liveExpense.currency).format()}',
+    ];
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.list_alt_outlined, size: 18, color: scheme.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Itemized Receipt (${payload.items.length} items)',
+                    style: textTheme.titleSmall,
+                  ),
+                ),
+                Text(
+                  payload.splitExtrasProportionally ? 'Proportional' : 'Equal extras',
+                  style: textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            if (extras.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                extras.join(' • '),
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+            if (payload.items.isNotEmpty) ...[
+              const Divider(height: 14),
+              for (final item in payload.items)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${item.name} (${item.assignedMemberIds.map((id) => DisplayNameHelper.resolveFromState(id, state)).join(', ')})',
+                          style: textTheme.bodySmall,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        Money(
+                          minorUnits: item.amountMinor,
+                          currency: liveExpense.currency,
+                        ).format(),
+                        style: textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(ledgerProvider);
@@ -227,6 +334,20 @@ class ExpenseDetailSheet extends ConsumerWidget {
               if (fxCard != null) ...[
                 const SizedBox(height: 14),
                 fxCard,
+              ],
+              if (liveExpense.recurringRuleId != null &&
+                  liveExpense.recurringRuleId!.trim().isNotEmpty) ...[
+                const SizedBox(height: 14),
+                _buildRecurringNoteCard(context),
+              ],
+              if (liveExpense.itemizedPayload != null) ...[
+                const SizedBox(height: 14),
+                _buildItemizedSummaryCard(
+                  context,
+                  state,
+                  liveExpense,
+                  liveExpense.itemizedPayload!,
+                ),
               ],
               if (liveExpense.hasReceipt) ...[
                 const SizedBox(height: 14),

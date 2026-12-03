@@ -8,6 +8,7 @@ import '../domain/models.dart';
 import 'google_drive_sync_repository.dart';
 import 'local_database.dart';
 import 'receipt_service.dart';
+import 'recurring_expense_engine.dart';
 import 'sync_repository.dart';
 
 /// Coordinates local-first writes, HLC ordering, validation, and remote sync.
@@ -16,13 +17,18 @@ class LedgerCoordinator {
     required this.localDb,
     required this.syncRepo,
     ReceiptService? receiptService,
+    RecurringExpenseEngine? recurringEngine,
     Uuid? uuid,
   })  : receiptService = receiptService ?? ReceiptService(),
-        _uuid = uuid ?? const Uuid();
+        _uuid = uuid ?? const Uuid() {
+    _recurringEngine = recurringEngine ??
+        RecurringExpenseEngine(localDb: localDb, uuid: _uuid);
+  }
 
   final LocalDatabase localDb;
   final SyncRepository syncRepo;
   final ReceiptService receiptService;
+  late final RecurringExpenseEngine _recurringEngine;
   final Uuid _uuid;
 
   HlcTimestamp? _clock;
@@ -809,6 +815,228 @@ class LedgerCoordinator {
     _clockSeeded = false;
     _clock = null;
     await _ensureClockSeeded(user.id);
+  }
+
+  RecurringExpenseTemplate _normalizeAndValidateRecurringTemplate(
+    RecurringExpenseTemplate template,
+  ) {
+    final trimmedTitle = template.title.trim();
+    if (trimmedTitle.isEmpty) {
+      throw ArgumentError('Recurring expense title cannot be empty');
+    }
+    _validateExpenseAmounts(
+      amountMinor: template.amountMinor,
+      payers: template.payers,
+      splits: template.splits,
+    );
+    if (template.fxRateMicros != null && template.fxRateMicros! <= 0) {
+      throw ArgumentError.value(
+        template.fxRateMicros,
+        'fxRateMicros',
+        'FX rate micros must be positive',
+      );
+    }
+    return template.copyWith(
+      title: trimmedTitle,
+      currency: template.currency.trim().toUpperCase(),
+      notes: _normalizeOptionalText(template.notes),
+      clearNotes: _normalizeOptionalText(template.notes) == null,
+      fxBaseCurrency: _normalizeOptionalCurrency(template.fxBaseCurrency),
+      clearFxBaseCurrency:
+          _normalizeOptionalCurrency(template.fxBaseCurrency) == null,
+      fxQuoteCurrency: _normalizeOptionalCurrency(template.fxQuoteCurrency),
+      clearFxQuoteCurrency:
+          _normalizeOptionalCurrency(template.fxQuoteCurrency) == null,
+      fxRateDate: _normalizeOptionalText(template.fxRateDate),
+      clearFxRateDate: _normalizeOptionalText(template.fxRateDate) == null,
+    );
+  }
+
+  /// Creates a recurring schedule rule (`FEAT-P2-05`) and optionally records
+  /// its initial occurrence (`occurrenceIndex = 0`) atomically.
+  Future<RecurringRule> createRecurringRule({
+    required String groupId,
+    required String ownerUserId,
+    required RecurrenceFrequency frequency,
+    required RecurringExpenseTemplate template,
+    int? anchorDay,
+    int? nextDueMillis,
+    int? endMillis,
+    bool createInitialExpense = false,
+    int? initialDateMillis,
+    String? authorDisplayName,
+  }) async {
+    final normalizedOwner = ownerUserId.trim().toLowerCase();
+    final normalizedTemplate = _normalizeAndValidateRecurringTemplate(template);
+    final ruleId = _uuid.v4();
+    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+
+    if (createInitialExpense) {
+      final firstMillis = initialDateMillis ?? nextDueMillis ?? now;
+      final firstUtc =
+          DateTime.fromMillisecondsSinceEpoch(firstMillis, isUtc: true);
+      final resolvedAnchorDay = (anchorDay ?? firstUtc.day).clamp(1, 31);
+      final computedNextDue = RecurringExpenseEngine.advanceDueMillis(
+        currentDueMillis: firstMillis,
+        frequency: frequency,
+        anchorDay: resolvedAnchorDay,
+      );
+      final expHlc = await _nextHlc(normalizedOwner);
+      final ruleHlc = await _nextHlc(normalizedOwner);
+      final initialExpense = Expense(
+        id: RecurringExpenseEngine.deterministicExpenseId(
+          ruleId,
+          0,
+          uuid: _uuid,
+        ),
+        groupId: groupId,
+        title: normalizedTemplate.title,
+        amountMinor: normalizedTemplate.amountMinor,
+        currency: normalizedTemplate.currency,
+        category: normalizedTemplate.category,
+        expenseDateMillis: firstMillis,
+        splitMode: normalizedTemplate.splitMode,
+        payers: normalizedTemplate.payers,
+        splits: normalizedTemplate.splits,
+        updatedBy: normalizedOwner,
+        hlcTimestamp: expHlc,
+        notes: normalizedTemplate.notes,
+        fxBaseCurrency: normalizedTemplate.fxBaseCurrency,
+        fxQuoteCurrency: normalizedTemplate.fxQuoteCurrency,
+        fxRateMicros: normalizedTemplate.fxRateMicros,
+        fxRateDate: normalizedTemplate.fxRateDate,
+        itemizedPayload: normalizedTemplate.itemizedPayload,
+        recurringRuleId: ruleId,
+      );
+      final isPastEnd = endMillis != null && computedNextDue > endMillis;
+      final rule = RecurringRule(
+        id: ruleId,
+        groupId: groupId,
+        ownerUserId: normalizedOwner,
+        frequency: frequency,
+        anchorDay: resolvedAnchorDay,
+        nextDueMillis: computedNextDue,
+        endMillis: endMillis,
+        occurrenceIndex: 1,
+        template: normalizedTemplate,
+        isPaused: isPastEnd,
+        hlcTimestamp: ruleHlc,
+      );
+
+      await localDb.runInTransaction((txn) async {
+        await localDb.upsertRecurringRuleLww(rule, executor: txn);
+        await localDb.upsertExpenseLww(initialExpense, executor: txn);
+        await _enqueueLocalOp(
+          SyncOperation(
+            schemaVersion:
+                SyncOperation.schemaVersionForExpense(initialExpense),
+            opId: _uuid.v4(),
+            groupId: groupId,
+            authorId: normalizedOwner,
+            authorDisplayName: authorDisplayName,
+            hlcTimestamp: expHlc,
+            type: SyncOpType.upsertExpense,
+            payload: initialExpense.toJson(),
+          ),
+          txn,
+        );
+      });
+      return rule;
+    }
+
+    final resolvedNextDue = nextDueMillis ?? initialDateMillis ?? now;
+    final dueUtc =
+        DateTime.fromMillisecondsSinceEpoch(resolvedNextDue, isUtc: true);
+    final resolvedAnchorDay = (anchorDay ?? dueUtc.day).clamp(1, 31);
+    final ruleHlc = await _nextHlc(normalizedOwner);
+    final rule = RecurringRule(
+      id: ruleId,
+      groupId: groupId,
+      ownerUserId: normalizedOwner,
+      frequency: frequency,
+      anchorDay: resolvedAnchorDay,
+      nextDueMillis: resolvedNextDue,
+      endMillis: endMillis,
+      occurrenceIndex: 0,
+      template: normalizedTemplate,
+      hlcTimestamp: ruleHlc,
+    );
+    await localDb.upsertRecurringRuleLww(rule);
+    return rule;
+  }
+
+  /// Updates an existing [RecurringRule] template/schedule via LWW.
+  Future<RecurringRule> updateRecurringRule({
+    required RecurringRule updatedRule,
+    required String authorId,
+  }) async {
+    final normalizedAuthor = authorId.trim().toLowerCase();
+    final normalizedTemplate =
+        _normalizeAndValidateRecurringTemplate(updatedRule.template);
+    final hlc = await _nextHlc(normalizedAuthor);
+    final nextRule = updatedRule.copyWith(
+      anchorDay: updatedRule.anchorDay.clamp(1, 31),
+      template: normalizedTemplate,
+      hlcTimestamp: hlc,
+    );
+    await localDb.upsertRecurringRuleLww(nextRule);
+    return nextRule;
+  }
+
+  /// Pauses or resumes a [RecurringRule] without modifying past generated expenses.
+  Future<RecurringRule> setRecurringRulePaused({
+    required RecurringRule rule,
+    required bool isPaused,
+    required String authorId,
+  }) async {
+    final normalizedAuthor = authorId.trim().toLowerCase();
+    final hlc = await _nextHlc(normalizedAuthor);
+    final nextRule = rule.copyWith(
+      isPaused: isPaused,
+      hlcTimestamp: hlc,
+    );
+    await localDb.upsertRecurringRuleLww(nextRule);
+    return nextRule;
+  }
+
+  /// Soft-deletes a [RecurringRule], halting future occurrences while preserving
+  /// all previously generated expenses.
+  Future<RecurringRule> deleteRecurringRule({
+    required RecurringRule rule,
+    required String authorId,
+  }) async {
+    final normalizedAuthor = authorId.trim().toLowerCase();
+    final hlc = await _nextHlc(normalizedAuthor);
+    final tombstone = rule.copyWith(
+      isDeleted: true,
+      hlcTimestamp: hlc,
+    );
+    await localDb.upsertRecurringRuleLww(tombstone);
+    return tombstone;
+  }
+
+  /// Evaluates active due recurring rules and creates deterministic UUID v5
+  /// expenses (`schemaVersion: 2`) for missed/due occurrences.
+  Future<List<Expense>> generateDueRecurringExpenses({
+    int? nowMillis,
+    String? activeUserId,
+    bool ownerOnly = true,
+    String? authorDisplayName,
+  }) async {
+    String resolvedUserId;
+    if (activeUserId != null && activeUserId.trim().isNotEmpty) {
+      resolvedUserId = activeUserId.trim().toLowerCase();
+    } else {
+      final user = await syncRepo.currentUser();
+      resolvedUserId = user?.id ?? LocalDatabase.localFallbackUserId;
+    }
+    return _recurringEngine.generateDueExpenses(
+      activeUserId: resolvedUserId,
+      nowMillis: nowMillis,
+      ownerOnly: ownerOnly,
+      authorDisplayName: authorDisplayName,
+      nextHlc: _nextHlc,
+    );
   }
 
   /// Pushes queued local operations and pulls + merges remote group operations.

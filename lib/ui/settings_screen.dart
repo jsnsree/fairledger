@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/export_service.dart';
 import '../domain/money.dart';
 import '../state/ledger_providers.dart';
 import '../state/settings_provider.dart';
@@ -51,7 +52,12 @@ Future<void> confirmSignOutWithOutboxGuard(
 /// Application settings screen for profile display name, default currency,
 /// theme mode, deferred offline migration, and privacy/zero-limit charter.
 class SettingsScreen extends ConsumerStatefulWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({
+    super.key,
+    this.pickBackupJsonForTest,
+  });
+
+  final Future<String?> Function()? pickBackupJsonForTest;
 
   @override
   ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
@@ -61,6 +67,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   final TextEditingController _nameController = TextEditingController();
   bool _nameEdited = false;
   bool _savingName = false;
+  bool _backupBusy = false;
   String? _nameError;
 
   @override
@@ -113,6 +120,104 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           _savingName = false;
           _nameError = e is FormatException ? e.message : e.toString();
         });
+      }
+    }
+  }
+
+  Future<void> _exportAllCsv() async {
+    if (_backupBusy) return;
+    setState(() => _backupBusy = true);
+    try {
+      await ref.read(ledgerProvider.notifier).exportAllCsv();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Exported all expenses to CSV')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('CSV export failed: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _backupBusy = false);
+      }
+    }
+  }
+
+  Future<void> _exportFullBackupJson() async {
+    if (_backupBusy) return;
+    setState(() => _backupBusy = true);
+    try {
+      await ref.read(ledgerProvider.notifier).exportFullBackupJson();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Exported full JSON backup')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Backup export failed: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _backupBusy = false);
+      }
+    }
+  }
+
+  Future<void> _restoreBackupJson() async {
+    if (_backupBusy) return;
+    setState(() => _backupBusy = true);
+    try {
+      final notifier = ref.read(ledgerProvider.notifier);
+      final jsonStr = await (widget.pickBackupJsonForTest != null
+          ? widget.pickBackupJsonForTest!()
+          : notifier.pickJsonBackupFile());
+      if (!mounted || jsonStr == null || jsonStr.trim().isEmpty) {
+        return;
+      }
+
+      final BackupPreview preview;
+      try {
+        preview = notifier.previewBackupRestore(jsonStr);
+      } catch (e) {
+        if (!mounted) return;
+        final msg = e is FormatException ? e.message : e.toString();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Invalid backup file: $msg')),
+        );
+        return;
+      }
+
+      final replaceExisting = await showDialog<bool>(
+        context: context,
+        builder: (_) => _RestoreBackupDialog(preview: preview),
+      );
+      if (replaceExisting == null || !mounted) return;
+
+      final result = await notifier.restoreBackupJson(
+        jsonStr,
+        replaceExisting: replaceExisting,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Restored ${result.groupsApplied} groups, '
+            '${result.expensesApplied} expenses, '
+            '${result.settlementsApplied} settlements.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Restore failed: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _backupBusy = false);
       }
     }
   }
@@ -335,6 +440,52 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             child: Padding(
               padding: const EdgeInsets.all(16),
               child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.import_export_outlined),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Export & Backup',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Your data belongs to you — export anytime with zero limits.',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                  ),
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: _backupBusy ? null : _exportAllCsv,
+                    icon: const Icon(Icons.table_chart_outlined),
+                    label: const Text('Export All Expenses (CSV)'),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: _backupBusy ? null : _exportFullBackupJson,
+                    icon: const Icon(Icons.backup_outlined),
+                    label: const Text('Export Full JSON Backup'),
+                  ),
+                  const SizedBox(height: 8),
+                  FilledButton.tonalIcon(
+                    onPressed: _backupBusy ? null : _restoreBackupJson,
+                    icon: const Icon(Icons.restore),
+                    label: const Text('Restore JSON Backup'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
@@ -359,6 +510,88 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _RestoreBackupDialog extends StatefulWidget {
+  const _RestoreBackupDialog({required this.preview});
+
+  final BackupPreview preview;
+
+  @override
+  State<_RestoreBackupDialog> createState() => _RestoreBackupDialogState();
+}
+
+class _RestoreBackupDialogState extends State<_RestoreBackupDialog> {
+  bool _replaceExisting = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.preview;
+    return AlertDialog(
+      title: const Text('Restore JSON Backup?'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Backup contains ${p.groupCount} groups, '
+              '${p.expenseCount} expenses, '
+              '${p.settlementCount} settlements, '
+              '${p.recurringRuleCount} recurring rules.',
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'Restore Mode',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: 8),
+            SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(
+                  value: false,
+                  label: Text('Merge'),
+                ),
+                ButtonSegment(
+                  value: true,
+                  label: Text('Clean Replace'),
+                ),
+              ],
+              selected: {_replaceExisting},
+              onSelectionChanged: (sel) {
+                setState(() => _replaceExisting = sel.first);
+              },
+            ),
+            const SizedBox(height: 10),
+            Text(
+              _replaceExisting
+                  ? 'Replaces all existing local groups, expenses, settlements, and recurring rules with this backup.'
+                  : 'Keeps existing records and applies newer entries using LWW timestamps.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          style: _replaceExisting
+              ? FilledButton.styleFrom(
+                  backgroundColor: Theme.of(context).colorScheme.error,
+                  foregroundColor: Theme.of(context).colorScheme.onError,
+                )
+              : null,
+          onPressed: () => Navigator.of(context).pop(_replaceExisting),
+          child: Text(_replaceExisting ? 'Replace & Restore' : 'Merge & Restore'),
+        ),
+      ],
     );
   }
 }

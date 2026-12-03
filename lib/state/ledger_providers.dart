@@ -1,17 +1,26 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/export_service.dart';
 import '../data/fx_rate_service.dart';
 import '../data/google_drive_sync_repository.dart';
 import '../data/ledger_coordinator.dart';
 import '../data/local_database.dart';
 import '../data/receipt_ocr_service.dart';
 import '../data/receipt_service.dart';
+import '../data/recurring_expense_engine.dart';
 import '../data/sync_repository.dart';
 import '../domain/debt_simplifier.dart';
 import '../domain/models.dart';
 import '../domain/money.dart';
 
 final localDbProvider = Provider<LocalDatabase>((ref) => LocalDatabase());
+
+final exportServiceProvider = Provider<ExportService>(
+  (ref) => ExportService(localDb: ref.watch(localDbProvider)),
+);
 
 final fxRateServiceProvider = Provider<FxRateService>(
   (ref) {
@@ -71,6 +80,7 @@ class LedgerState {
     this.groups = const [],
     this.expenses = const [],
     this.settlements = const [],
+    this.recurringRules = const [],
     this.pendingOutboxCount = 0,
     this.isSyncing = false,
     this.lastSyncReport,
@@ -84,6 +94,7 @@ class LedgerState {
   final List<ExpenseGroup> groups;
   final List<Expense> expenses;
   final List<Settlement> settlements;
+  final List<RecurringRule> recurringRules;
   final int pendingOutboxCount;
   final bool isSyncing;
   final SyncReport? lastSyncReport;
@@ -96,6 +107,10 @@ class LedgerState {
 
   List<ExpenseGroup> get visibleGroups =>
       groups.where((g) => !g.isDirect).toList();
+
+  List<RecurringRule> recurringRulesForGroup(String groupId) => recurringRules
+      .where((r) => r.groupId == groupId && !r.isDeleted)
+      .toList();
 
   bool get hasUnmergedLocalData =>
       currentUser != null && unmergedLocalCounts.hasAny;
@@ -113,6 +128,7 @@ class LedgerState {
     List<ExpenseGroup>? groups,
     List<Expense>? expenses,
     List<Settlement>? settlements,
+    List<RecurringRule>? recurringRules,
     int? pendingOutboxCount,
     bool? isSyncing,
     SyncReport? lastSyncReport,
@@ -128,6 +144,7 @@ class LedgerState {
       groups: groups ?? this.groups,
       expenses: expenses ?? this.expenses,
       settlements: settlements ?? this.settlements,
+      recurringRules: recurringRules ?? this.recurringRules,
       pendingOutboxCount: pendingOutboxCount ?? this.pendingOutboxCount,
       isSyncing: isSyncing ?? this.isSyncing,
       lastSyncReport: lastSyncReport ?? this.lastSyncReport,
@@ -147,8 +164,10 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
     this._sync, {
     ReceiptOcrService? receiptOcrService,
     FxRateService? fxRateService,
+    ExportService? exportService,
   })  : _receiptOcrService = receiptOcrService,
         _fxRateService = fxRateService,
+        _exportService = exportService,
         super(const LedgerState()) {
     refresh();
   }
@@ -160,8 +179,13 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
   bool _ownsReceiptOcrService = false;
   FxRateService? _fxRateService;
   bool _ownsFxRateService = false;
+  ExportService? _exportService;
+  bool _isGeneratingRecurring = false;
 
   ReceiptService get receiptService => _coordinator.receiptService;
+
+  ExportService get exportService =>
+      _exportService ??= ExportService(localDb: _db);
 
   FxRateService get fxRateService {
     final existing = _fxRateService;
@@ -188,13 +212,30 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
     super.dispose();
   }
 
-  Future<void> refresh() async {
+  Future<void> loadInitial() => refresh(generateDue: true);
+
+  Future<void> refresh({bool generateDue = true}) async {
     try {
       final user = await _sync.currentUser();
+      final activeUserId = user?.id ?? LocalDatabase.localFallbackUserId;
+
+      if (generateDue && !_isGeneratingRecurring) {
+        _isGeneratingRecurring = true;
+        try {
+          await _coordinator.generateDueRecurringExpenses(
+            activeUserId: activeUserId,
+            authorDisplayName: user?.displayName,
+          );
+        } finally {
+          _isGeneratingRecurring = false;
+        }
+      }
+
       final users = await _db.getUsers();
       final groups = await _db.getGroups();
       final expenses = await _db.getExpenses();
       final settlements = await _db.getSettlements();
+      final recurringRules = await _db.getRecurringRules();
       final outbox = await _db.getPendingOutbox();
       final localMeCounts = await _db.countLocalMeRecords();
 
@@ -205,6 +246,7 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
         groups: groups,
         expenses: expenses,
         settlements: settlements,
+        recurringRules: recurringRules,
         pendingOutboxCount: outbox.length,
         unmergedLocalCounts: localMeCounts,
         clearError: true,
@@ -486,7 +528,221 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
       state = state.copyWith(isSyncing: false, errorMessage: e.toString());
     }
   }
+
+  // --- Recurring Expenses (`CORE-402`, `FEAT-P2-05`) ---
+
+  Future<RecurringRule> createRecurringRule({
+    required String groupId,
+    required RecurrenceFrequency frequency,
+    required RecurringExpenseTemplate template,
+    int? anchorDay,
+    int? nextDueMillis,
+    int? endMillis,
+    bool createInitialExpense = false,
+    int? initialDateMillis,
+  }) async {
+    final rule = await _coordinator.createRecurringRule(
+      groupId: groupId,
+      ownerUserId: state.activeUserId,
+      frequency: frequency,
+      template: template,
+      anchorDay: anchorDay,
+      nextDueMillis: nextDueMillis,
+      endMillis: endMillis,
+      createInitialExpense: createInitialExpense,
+      initialDateMillis: initialDateMillis,
+      authorDisplayName: state.currentUser?.displayName,
+    );
+    await refresh(generateDue: false);
+    return rule;
+  }
+
+  Future<RecurringRule> updateRecurringRule(RecurringRule updatedRule) async {
+    final rule = await _coordinator.updateRecurringRule(
+      updatedRule: updatedRule,
+      authorId: state.activeUserId,
+    );
+    await refresh(generateDue: false);
+    return rule;
+  }
+
+  Future<RecurringRule> pauseRecurringRule(
+    RecurringRule rule, {
+    bool isPaused = true,
+  }) =>
+      setRecurringRulePaused(rule, isPaused);
+
+  Future<RecurringRule> setRecurringRulePaused(
+    RecurringRule rule,
+    bool isPaused,
+  ) async {
+    final updated = await _coordinator.setRecurringRulePaused(
+      rule: rule,
+      isPaused: isPaused,
+      authorId: state.activeUserId,
+    );
+    await refresh(generateDue: false);
+    return updated;
+  }
+
+  Future<RecurringRule> deleteRecurringRule(RecurringRule rule) async {
+    final tombstone = await _coordinator.deleteRecurringRule(
+      rule: rule,
+      authorId: state.activeUserId,
+    );
+    await refresh(generateDue: false);
+    return tombstone;
+  }
+
+  Future<List<Expense>> generateDueRecurringExpenses({
+    int? nowMillis,
+    bool ownerOnly = true,
+  }) async {
+    final generated = await _coordinator.generateDueRecurringExpenses(
+      nowMillis: nowMillis,
+      activeUserId: state.activeUserId,
+      ownerOnly: ownerOnly,
+      authorDisplayName: state.currentUser?.displayName,
+    );
+    await refresh(generateDue: false);
+    return generated;
+  }
+
+  // --- Export & JSON Backup/Restore (`CORE-403`, `FEAT-P2-07`) ---
+
+  Map<String, AppUser> _usersByIdMap() {
+    final map = <String, AppUser>{
+      for (final u in state.users) u.id.trim().toLowerCase(): u,
+    };
+    final current = state.currentUser;
+    if (current != null) {
+      map.putIfAbsent(current.id.trim().toLowerCase(), () => current);
+    }
+    return map;
+  }
+
+  Future<String> exportGroupCsv(
+    String groupId, {
+    bool share = true,
+  }) async {
+    final csvStr = exportService.generateCsv(
+      groups: state.groups,
+      expenses: state.expenses,
+      settlements: state.settlements,
+      usersById: _usersByIdMap(),
+      activeUserId: state.activeUserId,
+      filterGroupId: groupId,
+    );
+    if (share) {
+      final group = state.groups.cast<ExpenseGroup?>().firstWhere(
+            (g) => g?.id == groupId,
+            orElse: () => null,
+          );
+      final slug = (group?.name ?? groupId)
+          .trim()
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9]+'), '_');
+      await exportService.shareFileBytes(
+        'fairledger_${slug.isEmpty ? 'group' : slug}.csv',
+        Uint8List.fromList(utf8.encode(csvStr)),
+        'text/csv',
+        subject: 'FairLedger Export (${group?.name ?? groupId})',
+      );
+    }
+    return csvStr;
+  }
+
+  Future<String> exportAllCsv({bool share = true}) async {
+    final csvStr = exportService.generateCsv(
+      groups: state.groups,
+      expenses: state.expenses,
+      settlements: state.settlements,
+      usersById: _usersByIdMap(),
+      activeUserId: state.activeUserId,
+    );
+    if (share) {
+      await exportService.shareFileBytes(
+        'fairledger_all_expenses.csv',
+        Uint8List.fromList(utf8.encode(csvStr)),
+        'text/csv',
+        subject: 'FairLedger Full CSV Export',
+      );
+    }
+    return csvStr;
+  }
+
+  Future<Uint8List> exportGroupPdf(
+    ExpenseGroup group, {
+    bool share = true,
+  }) async {
+    final pdfBytes = await exportService.generateGroupPdf(
+      group: group,
+      expenses: state.expenses,
+      settlements: state.settlements,
+      usersById: _usersByIdMap(),
+    );
+    if (share) {
+      final slug = group.name
+          .trim()
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9]+'), '_');
+      await exportService.shareFileBytes(
+        'fairledger_${slug.isEmpty ? 'group' : slug}_report.pdf',
+        pdfBytes,
+        'application/pdf',
+        subject: 'FairLedger Summary: ${group.name}',
+      );
+    }
+    return pdfBytes;
+  }
+
+  Future<String> exportFullBackupJson({bool share = true}) async {
+    final users = await _db.getUsers();
+    final groups = await _db.getGroups();
+    final expenses = await _db.getExpenses();
+    final settlements = await _db.getSettlements();
+    final rules = await _db.getRecurringRules(includeDeleted: true);
+
+    final summary = await exportService.exportFullBackup(
+      users: users,
+      groups: groups,
+      expenses: expenses,
+      settlements: settlements,
+      recurringRules: rules,
+      share: share,
+    );
+    return summary.jsonContent;
+  }
+
+  BackupPreview previewBackupRestore(String jsonStr) =>
+      exportService.parseAndValidateBackup(jsonStr);
+
+  Future<String?> pickJsonBackupFile() => exportService.pickJsonBackupFile();
+
+  Future<BackupRestoreResult> restoreBackupJson(
+    String jsonStr, {
+    bool replaceExisting = false,
+  }) async {
+    final result = await exportService.restoreFromBackupJson(
+      jsonStr,
+      replaceExisting: replaceExisting,
+    );
+    await refresh(generateDue: false);
+    return result;
+  }
 }
+
+final recurringRulesProvider = Provider<List<RecurringRule>>(
+  (ref) => ref.watch(ledgerProvider).recurringRules,
+);
+
+final groupRecurringRulesProvider =
+    Provider.family<List<RecurringRule>, String>(
+  (ref, groupId) => ref
+      .watch(recurringRulesProvider)
+      .where((r) => r.groupId == groupId && !r.isDeleted)
+      .toList(),
+);
 
 final ledgerProvider = StateNotifierProvider<LedgerNotifier, LedgerState>(
   (ref) => LedgerNotifier(
@@ -495,5 +751,6 @@ final ledgerProvider = StateNotifierProvider<LedgerNotifier, LedgerState>(
     ref.watch(syncRepoProvider),
     receiptOcrService: ref.watch(receiptOcrServiceProvider),
     fxRateService: ref.watch(fxRateServiceProvider),
+    exportService: ref.watch(exportServiceProvider),
   ),
 );
