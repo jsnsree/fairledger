@@ -2346,12 +2346,13 @@ void main() {
       WidgetTester tester, {
       FutureOr<bool> Function()? until,
     }) async {
-      for (var i = 0; i < 25; i++) {
+      for (var i = 0; i < 40; i++) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 10)),
         );
         await tester.pump();
-        if (until == null || await until()) break;
+        if (until != null && await until()) break;
+        if (until == null && i >= 4) break;
       }
       await tester.pumpAndSettle();
     }
@@ -2713,7 +2714,10 @@ VISA ****4321 \$18.40
         await tester.tap(find.text('View'));
         await settleWithIo(
           tester,
-          until: () => find.byType(ReceiptViewerScreen).evaluate().isNotEmpty,
+          until: () =>
+              find.byType(ReceiptViewerScreen).evaluate().isNotEmpty &&
+              find.byType(InteractiveViewer).evaluate().isNotEmpty &&
+              find.byType(CircularProgressIndicator).evaluate().isEmpty,
         );
 
         expect(
@@ -2761,7 +2765,9 @@ VISA ****4321 \$18.40
           tester,
           until: () =>
               find.byType(Image).evaluate().isNotEmpty &&
-              find.byType(ReceiptViewerScreen).evaluate().isNotEmpty,
+              find.byType(InteractiveViewer).evaluate().isNotEmpty &&
+              find.byType(ReceiptViewerScreen).evaluate().isNotEmpty &&
+              find.byType(CircularProgressIndicator).evaluate().isEmpty,
         );
 
         expect(

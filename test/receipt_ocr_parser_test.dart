@@ -1,5 +1,4 @@
 import 'package:fairledger/data/receipt_ocr_service.dart';
-import 'package:fairledger/domain/receipt_ocr_parser.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

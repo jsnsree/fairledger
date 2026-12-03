@@ -577,17 +577,27 @@ void main() {
   late LocalDatabase localDb;
   late FakeSyncRepository fakeSync;
   late LedgerCoordinator coordinator;
+  late Directory testReceiptDir;
 
   setUp(() async {
+    testReceiptDir =
+        await Directory.systemTemp.createTemp('fairledger_coord_test_');
     final opened = await _openInMemoryDb();
     rawDb = opened.rawDb;
     localDb = opened.localDb;
     fakeSync = FakeSyncRepository(user: alice);
-    coordinator = LedgerCoordinator(localDb: localDb, syncRepo: fakeSync);
+    coordinator = LedgerCoordinator(
+      localDb: localDb,
+      syncRepo: fakeSync,
+      receiptService: ReceiptService(cacheDirectory: testReceiptDir),
+    );
   });
 
   tearDown(() async {
     await rawDb.close();
+    if (await testReceiptDir.exists()) {
+      await testReceiptDir.delete(recursive: true);
+    }
   });
 
   group('HLC startup seeding', () {
