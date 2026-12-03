@@ -1712,6 +1712,8 @@ void main() {
         await tester.pumpAndSettle();
 
         // Category filter chip.
+        await tester.ensureVisible(find.widgetWithText(FilterChip, 'Lodging'));
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(FilterChip, 'Lodging'));
         await tester.pumpAndSettle();
         expect(find.text('Expenses (1 of 3)'), findsOneWidget);
@@ -1719,10 +1721,14 @@ void main() {
         expect(find.text('Airport Taxi'), findsNothing);
         expectBalancesUnchanged();
 
+        await tester.ensureVisible(find.widgetWithText(FilterChip, 'All'));
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(FilterChip, 'All'));
         await tester.pumpAndSettle();
 
         // Date filter chips (using current DateTime.now() month boundaries).
+        await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'This Month'));
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(ChoiceChip, 'This Month'));
         await tester.pumpAndSettle();
         expect(find.text('Expenses (2 of 3)'), findsOneWidget);
@@ -1903,6 +1909,10 @@ void main() {
         expect(find.text('Bob paid You'), findsOneWidget);
 
         // Settlements category chip.
+        await tester.ensureVisible(
+          find.widgetWithText(FilterChip, 'Settlements'),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(FilterChip, 'Settlements'));
         await tester.pumpAndSettle();
         expect(find.text('Bob paid You'), findsOneWidget);
@@ -1910,16 +1920,22 @@ void main() {
         expect(find.text('Bistro Dinner'), findsNothing);
 
         // Travel category chip.
+        await tester.ensureVisible(find.widgetWithText(FilterChip, 'Travel'));
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(FilterChip, 'Travel'));
         await tester.pumpAndSettle();
         expect(find.text('Train Pass'), findsOneWidget);
         expect(find.text('Bob paid You'), findsNothing);
         expect(find.text('Bistro Dinner'), findsNothing);
 
+        await tester.ensureVisible(find.widgetWithText(FilterChip, 'All'));
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(FilterChip, 'All'));
         await tester.pumpAndSettle();
 
         // Date chip: Last Month.
+        await tester.ensureVisible(find.widgetWithText(ChoiceChip, 'Last Month'));
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(ChoiceChip, 'Last Month'));
         await tester.pumpAndSettle();
         expect(find.text('Bistro Dinner'), findsOneWidget);
@@ -2083,7 +2099,8 @@ void main() {
         await tester.tap(find.byTooltip('Settings'));
         await tester.pumpAndSettle();
 
-        await tester.scrollUntilVisible(find.text('Sign Out'), 200);
+        await tester.ensureVisible(find.text('Sign Out'));
+        await tester.pumpAndSettle();
         await tester.tap(find.text('Sign Out'));
         await tester.pumpAndSettle();
 
