@@ -364,132 +364,15 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
     BuildContext context,
     ExpenseGroup liveGroup,
   ) async {
-    final nameCtrl = TextEditingController(text: liveGroup.name);
-    var category = liveGroup.category;
-    var currency = liveGroup.defaultCurrency;
-    var simplifyDebts = liveGroup.simplifyDebts;
-    String? errorText;
-    var saving = false;
-
-    final currencyOptions = CurrencySpec.supported.keys.contains(currency)
-        ? CurrencySpec.supported.keys.toList()
-        : [...CurrencySpec.supported.keys, currency];
-
-    await showDialog<void>(
+    final updated = await showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Group Settings'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  enabled: !saving,
-                  decoration: InputDecoration(
-                    labelText: 'Group Name',
-                    errorText: errorText,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<GroupCategory>(
-                  value: category,
-                  decoration: const InputDecoration(labelText: 'Type'),
-                  items: GroupCategory.values
-                      .map(
-                        (c) => DropdownMenuItem(
-                          value: c,
-                          child: Text(c.name.toUpperCase()),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: saving
-                      ? null
-                      : (v) {
-                          if (v != null) setDialogState(() => category = v);
-                        },
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  value: currency,
-                  decoration: const InputDecoration(labelText: 'Currency'),
-                  items: currencyOptions
-                      .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                      .toList(),
-                  onChanged: saving
-                      ? null
-                      : (v) {
-                          if (v != null) setDialogState(() => currency = v);
-                        },
-                ),
-                const SizedBox(height: 8),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Simplify group debts'),
-                  subtitle: const Text(
-                    'Combine indirect debts into fewer transfers',
-                  ),
-                  value: simplifyDebts,
-                  onChanged: saving
-                      ? null
-                      : (val) => setDialogState(() => simplifyDebts = val),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: saving ? null : () => Navigator.of(ctx).pop(),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: saving
-                  ? null
-                  : () async {
-                      final trimmed = nameCtrl.text.trim();
-                      if (trimmed.isEmpty) {
-                        setDialogState(() {
-                          errorText = 'Group name cannot be empty';
-                        });
-                        return;
-                      }
-                      setDialogState(() {
-                        errorText = null;
-                        saving = true;
-                      });
-                      try {
-                        await ref.read(ledgerProvider.notifier).updateGroup(
-                              liveGroup.copyWith(
-                                name: trimmed,
-                                category: category,
-                                defaultCurrency: currency,
-                                simplifyDebts: simplifyDebts,
-                              ),
-                            );
-                        if (!ctx.mounted) return;
-                        Navigator.of(ctx).pop();
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Group updated')),
-                          );
-                        }
-                      } catch (e) {
-                        if (ctx.mounted) {
-                          setDialogState(() {
-                            saving = false;
-                            errorText = e.toString();
-                          });
-                        }
-                      }
-                    },
-              child: Text(saving ? 'Saving...' : 'Save'),
-            ),
-          ],
-        ),
-      ),
+      builder: (_) => _GroupSettingsDialog(liveGroup: liveGroup),
     );
-    nameCtrl.dispose();
+    if (updated == true && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Group updated')),
+      );
+    }
   }
 
   Future<void> _confirmDeleteSettlement(
@@ -544,135 +427,295 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
     BuildContext context,
     ExpenseGroup liveGroup,
   ) async {
-    final emailCtrl = TextEditingController();
-    String? errorText;
-    String? inviteLink;
-    var submitting = false;
-
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          final currentLink = inviteLink;
-          return AlertDialog(
-            title: const Text('Invite Member'),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  TextField(
-                    controller: emailCtrl,
-                    enabled: currentLink == null && !submitting,
-                    keyboardType: TextInputType.emailAddress,
-                    decoration: InputDecoration(
-                      labelText: 'Member Google Email',
-                      hintText: 'friend@gmail.com',
-                      errorText: errorText,
-                    ),
-                  ),
-                  if (currentLink != null) ...[
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Share this invite link so they can authorize the Drive folder:',
-                    ),
-                    const SizedBox(height: 6),
-                    SelectableText(
-                      currentLink,
-                      style: Theme.of(ctx).textTheme.bodySmall,
-                    ),
-                  ],
-                ],
+      builder: (_) => _InviteMemberDialog(
+        liveGroup: liveGroup,
+        hostMessenger: ScaffoldMessenger.of(context),
+      ),
+    );
+  }
+}
+
+class _GroupSettingsDialog extends ConsumerStatefulWidget {
+  const _GroupSettingsDialog({required this.liveGroup});
+
+  final ExpenseGroup liveGroup;
+
+  @override
+  ConsumerState<_GroupSettingsDialog> createState() =>
+      _GroupSettingsDialogState();
+}
+
+class _GroupSettingsDialogState extends ConsumerState<_GroupSettingsDialog> {
+  late final TextEditingController _nameCtrl;
+  late GroupCategory _category;
+  late String _currency;
+  late bool _simplifyDebts;
+  String? _errorText;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.liveGroup.name);
+    _category = widget.liveGroup.category;
+    _currency = widget.liveGroup.defaultCurrency;
+    _simplifyDebts = widget.liveGroup.simplifyDebts;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final currencyOptions = CurrencySpec.supported.keys.contains(_currency)
+        ? CurrencySpec.supported.keys.toList()
+        : [...CurrencySpec.supported.keys, _currency];
+
+    return AlertDialog(
+      title: const Text('Group Settings'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _nameCtrl,
+              enabled: !_saving,
+              decoration: InputDecoration(
+                labelText: 'Group Name',
+                errorText: _errorText,
               ),
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('Close'),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<GroupCategory>(
+              value: _category,
+              decoration: const InputDecoration(labelText: 'Type'),
+              items: GroupCategory.values
+                  .map(
+                    (c) => DropdownMenuItem(
+                      value: c,
+                      child: Text(c.name.toUpperCase()),
+                    ),
+                  )
+                  .toList(),
+              onChanged: _saving
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _category = v);
+                    },
+            ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String>(
+              value: _currency,
+              decoration: const InputDecoration(labelText: 'Currency'),
+              items: currencyOptions
+                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                  .toList(),
+              onChanged: _saving
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _currency = v);
+                    },
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Simplify group debts'),
+              subtitle: const Text(
+                'Combine indirect debts into fewer transfers',
               ),
-              if (currentLink != null)
-                FilledButton.icon(
-                  onPressed: () async {
-                    await Clipboard.setData(ClipboardData(text: currentLink));
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Invite link copied')),
+              value: _simplifyDebts,
+              onChanged: _saving
+                  ? null
+                  : (val) => setState(() => _simplifyDebts = val),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.of(context).pop(false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _saving
+              ? null
+              : () async {
+                  final trimmed = _nameCtrl.text.trim();
+                  if (trimmed.isEmpty) {
+                    setState(() {
+                      _errorText = 'Group name cannot be empty';
+                    });
+                    return;
+                  }
+                  setState(() {
+                    _errorText = null;
+                    _saving = true;
+                  });
+                  try {
+                    await ref.read(ledgerProvider.notifier).updateGroup(
+                          widget.liveGroup.copyWith(
+                            name: trimmed,
+                            category: _category,
+                            defaultCurrency: _currency,
+                            simplifyDebts: _simplifyDebts,
+                          ),
+                        );
+                    if (!mounted) return;
+                    Navigator.of(context).pop(true);
+                  } catch (e) {
+                    if (mounted) {
+                      setState(() {
+                        _saving = false;
+                        _errorText = e.toString();
+                      });
+                    }
+                  }
+                },
+          child: Text(_saving ? 'Saving...' : 'Save'),
+        ),
+      ],
+    );
+  }
+}
+
+class _InviteMemberDialog extends ConsumerStatefulWidget {
+  const _InviteMemberDialog({
+    required this.liveGroup,
+    required this.hostMessenger,
+  });
+
+  final ExpenseGroup liveGroup;
+  final ScaffoldMessengerState hostMessenger;
+
+  @override
+  ConsumerState<_InviteMemberDialog> createState() =>
+      _InviteMemberDialogState();
+}
+
+class _InviteMemberDialogState extends ConsumerState<_InviteMemberDialog> {
+  final _emailCtrl = TextEditingController();
+  String? _errorText;
+  String? _inviteLink;
+  bool _submitting = false;
+
+  @override
+  void dispose() {
+    _emailCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final currentLink = _inviteLink;
+    return AlertDialog(
+      title: const Text('Invite Member'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _emailCtrl,
+              enabled: currentLink == null && !_submitting,
+              keyboardType: TextInputType.emailAddress,
+              decoration: InputDecoration(
+                labelText: 'Member Google Email',
+                hintText: 'friend@gmail.com',
+                errorText: _errorText,
+              ),
+            ),
+            if (currentLink != null) ...[
+              const SizedBox(height: 12),
+              const Text(
+                'Share this invite link so they can authorize the Drive folder:',
+              ),
+              const SizedBox(height: 6),
+              SelectableText(
+                currentLink,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Close'),
+        ),
+        if (currentLink != null)
+          FilledButton.icon(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: currentLink));
+              widget.hostMessenger.showSnackBar(
+                const SnackBar(content: Text('Invite link copied')),
+              );
+            },
+            icon: const Icon(Icons.copy),
+            label: const Text('Copy Invite Link'),
+          )
+        else
+          FilledButton(
+            onPressed: _submitting
+                ? null
+                : () async {
+                    final normalized = _emailCtrl.text.trim().toLowerCase();
+                    if (!DisplayNameHelper.isValidEmail(normalized)) {
+                      setState(() {
+                        _errorText = 'Enter a valid email address.';
+                      });
+                      return;
+                    }
+                    setState(() {
+                      _errorText = null;
+                      _submitting = true;
+                    });
+                    try {
+                      final link = await ref
+                          .read(ledgerProvider.notifier)
+                          .inviteMember(
+                            group: widget.liveGroup,
+                            email: normalized,
+                          );
+                      if (!mounted) return;
+                      if (link.isNotEmpty) {
+                        setState(() {
+                          _inviteLink = link;
+                          _submitting = false;
+                        });
+                        widget.hostMessenger.showSnackBar(
+                          SnackBar(content: Text('Invited $normalized')),
+                        );
+                      } else {
+                        Navigator.of(context).pop();
+                        widget.hostMessenger.showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              'Added $normalized locally. Drive invite will sync when online.',
+                            ),
+                          ),
+                        );
+                      }
+                    } catch (e) {
+                      if (mounted) {
+                        setState(() {
+                          _submitting = false;
+                          _errorText = e.toString();
+                        });
+                      }
+                      widget.hostMessenger.showSnackBar(
+                        SnackBar(content: Text('Invite failed: $e')),
                       );
                     }
                   },
-                  icon: const Icon(Icons.copy),
-                  label: const Text('Copy Invite Link'),
-                )
-              else
-                FilledButton(
-                  onPressed: submitting
-                      ? null
-                      : () async {
-                          final normalized =
-                              emailCtrl.text.trim().toLowerCase();
-                          if (!DisplayNameHelper.isValidEmail(normalized)) {
-                            setDialogState(() {
-                              errorText = 'Enter a valid email address.';
-                            });
-                            return;
-                          }
-                          setDialogState(() {
-                            errorText = null;
-                            submitting = true;
-                          });
-                          try {
-                            final link = await ref
-                                .read(ledgerProvider.notifier)
-                                .inviteMember(
-                                  group: liveGroup,
-                                  email: normalized,
-                                );
-                            if (!ctx.mounted) return;
-                            if (link.isNotEmpty) {
-                              setDialogState(() {
-                                inviteLink = link;
-                                submitting = false;
-                              });
-                              if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('Invited $normalized'),
-                                  ),
-                                );
-                              }
-                            } else {
-                              Navigator.of(ctx).pop();
-                              if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text(
-                                      'Added $normalized locally. Drive invite will sync when online.',
-                                    ),
-                                  ),
-                                );
-                              }
-                            }
-                          } catch (e) {
-                            if (ctx.mounted) {
-                              setDialogState(() {
-                                submitting = false;
-                                errorText = e.toString();
-                              });
-                            }
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text('Invite failed: $e')),
-                              );
-                            }
-                          }
-                        },
-                  child: Text(submitting ? 'Inviting...' : 'Invite'),
-                ),
-            ],
-          );
-        },
-      ),
+            child: Text(_submitting ? 'Inviting...' : 'Invite'),
+          ),
+      ],
     );
-    emailCtrl.dispose();
   }
 }

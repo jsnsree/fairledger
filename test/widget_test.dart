@@ -822,7 +822,10 @@ void main() {
         expect(find.text('Your Own Google Cloud Storage'), findsOneWidget);
         expect(find.text('Alice'), findsOneWidget);
         expect(find.text('alice@example.com'), findsOneWidget);
-        expect(find.text('Pending offline changes: 0'), findsOneWidget);
+        expect(
+          find.text('All changes backed up (0 pending uploads)'),
+          findsOneWidget,
+        );
       },
     );
   });
@@ -948,6 +951,7 @@ void main() {
         await tester.scrollUntilVisible(
           find.text('Settlement History (1)'),
           200,
+          scrollable: find.byType(Scrollable).first,
         );
         expect(find.text('Settlement History (1)'), findsOneWidget);
         expect(find.text('Charlie paid You'), findsOneWidget);

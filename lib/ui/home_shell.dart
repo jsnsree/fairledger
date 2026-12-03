@@ -245,204 +245,240 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   }
 
   Future<void> _showCreateGroupDialog(BuildContext context) async {
-    final nameCtrl = TextEditingController();
-    final membersCtrl = TextEditingController();
-    final defaultCurrency = ref.read(settingsProvider).defaultCurrency;
-    var currency = CurrencySpec.supported.containsKey(defaultCurrency)
-        ? defaultCurrency
-        : 'USD';
-    var category = GroupCategory.trip;
-    String? nameError;
-    String? membersError;
-
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Create Group'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  decoration: InputDecoration(
-                    labelText: 'Group Name',
-                    errorText: nameError,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: membersCtrl,
-                  keyboardType: TextInputType.emailAddress,
-                  decoration: InputDecoration(
-                    labelText: 'Other Member Emails (comma separated)',
-                    hintText: 'alice@gmail.com, bob@gmail.com',
-                    errorText: membersError,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  value: currency,
-                  decoration: const InputDecoration(labelText: 'Currency'),
-                  items: CurrencySpec.supported.keys
-                      .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) setDialogState(() => currency = v);
-                  },
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<GroupCategory>(
-                  value: category,
-                  decoration: const InputDecoration(labelText: 'Type'),
-                  items: GroupCategory.values
-                      .map(
-                        (c) => DropdownMenuItem(
-                          value: c,
-                          child: Text(c.name.toUpperCase()),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) setDialogState(() => category = v);
-                  },
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                final trimmedName = nameCtrl.text.trim();
-                final rawTokens = membersCtrl.text
-                    .split(',')
-                    .map((s) => s.trim().toLowerCase())
-                    .where((s) => s.isNotEmpty)
-                    .toList();
-                final invalidEmails = rawTokens
-                    .where((e) => !DisplayNameHelper.isValidEmail(e))
-                    .toList();
-
-                if (trimmedName.isEmpty || invalidEmails.isNotEmpty) {
-                  setDialogState(() {
-                    nameError = trimmedName.isEmpty
-                        ? 'Group name cannot be empty'
-                        : null;
-                    membersError = invalidEmails.isNotEmpty
-                        ? 'Invalid email(s): ${invalidEmails.join(', ')}'
-                        : null;
-                  });
-                  return;
-                }
-
-                final uniqueMembers = rawTokens.toSet().toList();
-                await ref.read(ledgerProvider.notifier).createGroup(
-                      name: trimmedName,
-                      category: category,
-                      currency: currency,
-                      memberIds: uniqueMembers,
-                    );
-                if (ctx.mounted) Navigator.pop(ctx);
-              },
-              child: const Text('Create'),
-            ),
-          ],
-        ),
-      ),
+      builder: (_) => const _CreateGroupDialog(),
     );
-    nameCtrl.dispose();
-    membersCtrl.dispose();
   }
 
   Future<void> _showAddFriendDialog(BuildContext context) async {
-    final emailCtrl = TextEditingController();
-    final nameCtrl = TextEditingController();
-    final defaultCurrency = ref.read(settingsProvider).defaultCurrency;
-    String? errorText;
-
-    await showDialog<void>(
+    final addedFriendEmail = await showDialog<String>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Add Friend (1-on-1)'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: emailCtrl,
-                  keyboardType: TextInputType.emailAddress,
-                  decoration: InputDecoration(
-                    labelText: 'Friend Google Email',
-                    hintText: 'friend@gmail.com',
-                    errorText: errorText,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Display Name (optional)',
-                    hintText: 'Alex',
-                  ),
-                ),
-              ],
+      builder: (_) => const _AddFriendDialog(),
+    );
+    if (addedFriendEmail != null && context.mounted) {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => FriendDetailScreen(friendId: addedFriendEmail),
+        ),
+      );
+    }
+  }
+}
+
+class _CreateGroupDialog extends ConsumerStatefulWidget {
+  const _CreateGroupDialog();
+
+  @override
+  ConsumerState<_CreateGroupDialog> createState() => _CreateGroupDialogState();
+}
+
+class _CreateGroupDialogState extends ConsumerState<_CreateGroupDialog> {
+  final _nameCtrl = TextEditingController();
+  final _membersCtrl = TextEditingController();
+  late String _currency;
+  GroupCategory _category = GroupCategory.trip;
+  String? _nameError;
+  String? _membersError;
+
+  @override
+  void initState() {
+    super.initState();
+    final defaultCurrency = ref.read(settingsProvider).defaultCurrency;
+    _currency = CurrencySpec.supported.containsKey(defaultCurrency)
+        ? defaultCurrency
+        : 'USD';
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _membersCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Create Group'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _nameCtrl,
+              decoration: InputDecoration(
+                labelText: 'Group Name',
+                errorText: _nameError,
+              ),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Cancel'),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _membersCtrl,
+              keyboardType: TextInputType.emailAddress,
+              decoration: InputDecoration(
+                labelText: 'Other Member Emails (comma separated)',
+                hintText: 'alice@gmail.com, bob@gmail.com',
+                errorText: _membersError,
+              ),
             ),
-            FilledButton(
-              onPressed: () async {
-                final email = emailCtrl.text.trim().toLowerCase();
-                if (!DisplayNameHelper.isValidEmail(email)) {
-                  setDialogState(() {
-                    errorText = 'Enter a valid email address.';
-                  });
-                  return;
-                }
-                try {
-                  final displayName = nameCtrl.text.trim();
-                  await ref
-                      .read(ledgerProvider.notifier)
-                      .createDirectFriendLedger(
-                        friendEmail: email,
-                        friendDisplayName:
-                            displayName.isEmpty ? null : displayName,
-                        currency: defaultCurrency,
-                      );
-                  if (!ctx.mounted) return;
-                  Navigator.of(ctx).pop();
-                  if (context.mounted) {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => FriendDetailScreen(friendId: email),
-                      ),
-                    );
-                  }
-                } catch (e) {
-                  if (ctx.mounted) {
-                    setDialogState(() {
-                      errorText = e.toString();
-                    });
-                  }
-                }
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              value: _currency,
+              decoration: const InputDecoration(labelText: 'Currency'),
+              items: CurrencySpec.supported.keys
+                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                  .toList(),
+              onChanged: (v) {
+                if (v != null) setState(() => _currency = v);
               },
-              child: const Text('Add'),
+            ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<GroupCategory>(
+              value: _category,
+              decoration: const InputDecoration(labelText: 'Type'),
+              items: GroupCategory.values
+                  .map(
+                    (c) => DropdownMenuItem(
+                      value: c,
+                      child: Text(c.name.toUpperCase()),
+                    ),
+                  )
+                  .toList(),
+              onChanged: (v) {
+                if (v != null) setState(() => _category = v);
+              },
             ),
           ],
         ),
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            final trimmedName = _nameCtrl.text.trim();
+            final rawTokens = _membersCtrl.text
+                .split(',')
+                .map((s) => s.trim().toLowerCase())
+                .where((s) => s.isNotEmpty)
+                .toList();
+            final invalidEmails = rawTokens
+                .where((e) => !DisplayNameHelper.isValidEmail(e))
+                .toList();
+
+            if (trimmedName.isEmpty || invalidEmails.isNotEmpty) {
+              setState(() {
+                _nameError =
+                    trimmedName.isEmpty ? 'Group name cannot be empty' : null;
+                _membersError = invalidEmails.isNotEmpty
+                    ? 'Invalid email(s): ${invalidEmails.join(', ')}'
+                    : null;
+              });
+              return;
+            }
+
+            final uniqueMembers = rawTokens.toSet().toList();
+            await ref.read(ledgerProvider.notifier).createGroup(
+                  name: trimmedName,
+                  category: _category,
+                  currency: _currency,
+                  memberIds: uniqueMembers,
+                );
+            if (mounted) Navigator.of(context).pop();
+          },
+          child: const Text('Create'),
+        ),
+      ],
     );
-    emailCtrl.dispose();
-    nameCtrl.dispose();
+  }
+}
+
+class _AddFriendDialog extends ConsumerStatefulWidget {
+  const _AddFriendDialog();
+
+  @override
+  ConsumerState<_AddFriendDialog> createState() => _AddFriendDialogState();
+}
+
+class _AddFriendDialogState extends ConsumerState<_AddFriendDialog> {
+  final _emailCtrl = TextEditingController();
+  final _nameCtrl = TextEditingController();
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _emailCtrl.dispose();
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final defaultCurrency = ref.read(settingsProvider).defaultCurrency;
+    return AlertDialog(
+      title: const Text('Add Friend (1-on-1)'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _emailCtrl,
+              keyboardType: TextInputType.emailAddress,
+              decoration: InputDecoration(
+                labelText: 'Friend Google Email',
+                hintText: 'friend@gmail.com',
+                errorText: _errorText,
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _nameCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Display Name (optional)',
+                hintText: 'Alex',
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            final email = _emailCtrl.text.trim().toLowerCase();
+            if (!DisplayNameHelper.isValidEmail(email)) {
+              setState(() {
+                _errorText = 'Enter a valid email address.';
+              });
+              return;
+            }
+            try {
+              final displayName = _nameCtrl.text.trim();
+              await ref.read(ledgerProvider.notifier).createDirectFriendLedger(
+                    friendEmail: email,
+                    friendDisplayName: displayName.isEmpty ? null : displayName,
+                    currency: defaultCurrency,
+                  );
+              if (!mounted) return;
+              Navigator.of(context).pop(email);
+            } catch (e) {
+              if (mounted) {
+                setState(() {
+                  _errorText = e.toString();
+                });
+              }
+            }
+          },
+          child: const Text('Add'),
+        ),
+      ],
+    );
   }
 }
 
