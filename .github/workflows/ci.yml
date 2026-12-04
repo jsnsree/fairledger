@@ -42,7 +42,7 @@ jobs:
         run: flutter test --reporter expanded --timeout 20s
 
   build_android_debug:
-    name: Android Debug APK Smoke Build
+    name: Android Debug APK & Release AAB Build
     runs-on: ubuntu-latest
     needs: analyze_and_test
 
@@ -50,7 +50,7 @@ jobs:
       - name: Free disk space for Android build
         run: |
           df -h
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/lib/android/sdk/system-images || true
           df -h
 
       - name: Checkout repository
@@ -68,71 +68,6 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Generate Android platform scaffold
-        run: |
-          flutter create . --org dev.fairledger --project-name fairledger --platforms=android
-          git checkout -- pubspec.yaml lib/ test/
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          kts = Path('android/app/build.gradle.kts')
-          groovy = Path('android/app/build.gradle')
-
-          if kts.exists():
-              text = kts.read_text()
-              if 'isCoreLibraryDesugaringEnabled' not in text:
-                  text = re.sub(
-                      r'(compileOptions\s*\{)',
-                      r'\1\n        isCoreLibraryDesugaringEnabled = true',
-                      text,
-                      count=1,
-                  )
-              text = re.sub(
-                  r'minSdk\s*=\s*(?:flutter\.minSdkVersion|\d+)',
-                  lambda m: 'minSdk = 24' if 'flutter.minSdkVersion' in m.group(0) or int(m.group(0).split('=')[1].strip()) < 24 else m.group(0),
-                  text,
-              )
-              if 'com.android.tools:desugar_jdk_libs' not in text:
-                  if re.search(r'\bdependencies\s*\{', text):
-                      text = re.sub(
-                          r'(\bdependencies\s*\{)',
-                          r'\1\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")',
-                          text,
-                          count=1,
-                      )
-                  else:
-                      text += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
-              kts.write_text(text)
-          elif groovy.exists():
-              text = groovy.read_text()
-              if 'coreLibraryDesugaringEnabled' not in text:
-                  text = re.sub(
-                      r'(compileOptions\s*\{)',
-                      r'\1\n        coreLibraryDesugaringEnabled true',
-                      text,
-                      count=1,
-                  )
-              text = re.sub(
-                  r'(minSdk(?:Version)?)\s+(?:flutter\.minSdkVersion|\d+)',
-                  lambda m: f'{m.group(1)} 24' if 'flutter.minSdkVersion' in m.group(0) or int(m.group(0).split()[-1]) < 24 else m.group(0),
-                  text,
-              )
-              if 'com.android.tools:desugar_jdk_libs' not in text:
-                  if re.search(r'\bdependencies\s*\{', text):
-                      text = re.sub(
-                          r'(\bdependencies\s*\{)',
-                          r"\1\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'",
-                          text,
-                          count=1,
-                      )
-                  else:
-                      text += "\ndependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'\n}\n"
-              groovy.write_text(text)
-          else:
-              raise SystemExit('Neither android/app/build.gradle.kts nor android/app/build.gradle found')
-          PY
-
       - name: Install dependencies
         run: flutter pub get
 
@@ -142,8 +77,17 @@ jobs:
       - name: Build Android debug APK
         run: flutter build apk --debug
 
+      - name: Build Android release AAB (R8/ProGuard verification)
+        run: flutter build appbundle --release
+
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: fairledger-debug-apk
           path: build/app/outputs/flutter-apk/app-debug.apk
+
+      - name: Upload release AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fairledger-release-aab
+          path: build/app/outputs/bundle/release/app-release.aab
