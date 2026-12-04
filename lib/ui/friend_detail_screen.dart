@@ -342,8 +342,12 @@ class FriendDetailScreen extends ConsumerWidget {
                           style:
                               Theme.of(context).textTheme.titleMedium?.copyWith(
                                     color: entry.value >= 0
-                                        ? FairLedgerTheme.positiveColor
-                                        : FairLedgerTheme.negativeColor,
+                                        ? FairLedgerTheme.positiveColorFor(
+                                            Theme.of(context).brightness,
+                                          )
+                                        : FairLedgerTheme.negativeColorFor(
+                                            Theme.of(context).brightness,
+                                          ),
                                     fontWeight: FontWeight.bold,
                                   ),
                         ),

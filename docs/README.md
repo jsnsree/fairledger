@@ -23,7 +23,8 @@
 - **Sprint 0 (Planning & Architecture):** Completed (`BA-001`, `BA-002`, `ARCH-001`, `ARCH-002`, `ARCH-003`, `QA-001`).
 - **Sprint 1 & Sprint 2 (Phase 1 MVP Core & Completion):** Implemented and verified on GitHub Actions CI (`https://github.com/jsnsree/fairledger`, commit `d01b563`, run `47018401663`: `flutter analyze --no-fatal-infos` 0 errors/0 warnings, `+53: All tests passed!`, `fairledger-debug-apk` built). Only physical 2-account device Drive E2E verification (`QA-109` / Gate 0 in [`QA_DRIVE_E2E_MATRIX.md`](./QA_DRIVE_E2E_MATRIX.md)) remains pending a real device + GCP OAuth setup.
 - **Sprint 4 (Phase 2 Pro Part 2 — Itemized Splits, Recurring Bills, Charts & Export/Restore):** Completed and verified on GitHub Actions CI (commit `62926bd`, run `47193866174`: `flutter analyze --no-fatal-infos` 0 errors/0 warnings, `+108: All tests passed!`, `fairledger-debug-apk` built, Phase 2 Feature-Complete Free Gate passed).
-- **Current Stage (Phase 3 — Sprint 5):** Starting `ARCH-501` -> `CORE-502` -> `UI-503` -> `QA-504` (SQLite `v3->v4`, AES-256-GCM E2EE + QR key wrap, Home widgets, local reminders & UPI payment deep links).
+- **Sprint 5 (Phase 3 Polish Part 1 — E2EE Vault, Home Widgets, Local Reminders & UPI Deep Links):** Completed and verified on GitHub Actions CI (commit `b524dc4`, run `47252889277`: `flutter analyze --no-fatal-infos` 0 errors/0 warnings, `+140: All tests passed!`, `fairledger-debug-apk` built, Privacy & Ecosystem Gate passed).
+- **Current Stage (Phase 3 — Sprint 6):** Starting `ARCH-601` -> `CORE-602` -> `UI-603` / `BA-604` -> `QA-605` (BYO-GCP Firestore adapter, `workmanager` background sync, ARB i18n/RTL & WCAG 2.1 AA polish, and Store/OAuth release readiness).
 - **CI Execution:** Because `flutter` and `dart` SDKs are not installed on this local Windows workstation, static analysis, automated tests, and Android debug APK smoke builds execute via GitHub Actions (`.github/workflows/ci.yml`).
 
 ---

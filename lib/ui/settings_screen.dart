@@ -2,9 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/export_service.dart';
+import '../data/gcp_firestore_sync_repository.dart';
 import '../domain/money.dart';
+import '../l10n/l10n_ext.dart';
 import '../state/ledger_providers.dart';
 import '../state/settings_provider.dart';
+import 'byo_gcp_settings_screen.dart';
 
 /// Confirms sign-out with an explicit warning dialog whenever local changes
 /// remain queued in `sync_outbox`.
@@ -281,9 +284,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ? settings.defaultCurrency
             : 'USD';
 
+    final l10n = context.l10n;
+    final isByoActive =
+        settings.syncBackendType == SyncBackendType.gcpFirestore;
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Settings'),
+        title: Text(l10n.settingsTitle),
       ),
       body: ListView(
         padding: const EdgeInsets.all(16),
@@ -391,12 +398,108 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         label: Text('Dark'),
                       ),
                     ],
-                    selected: {settings.themeMode},
+                      selected: {settings.themeMode},
                     onSelectionChanged: (sel) {
                       ref
                           .read(settingsProvider.notifier)
                           .setThemeMode(sel.first);
                     },
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    l10n.languageTitle,
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String?>(
+                    value: settings.localeCode,
+                    decoration: InputDecoration(
+                      labelText: l10n.languageTitle,
+                      border: const OutlineInputBorder(),
+                    ),
+                    items: [
+                      DropdownMenuItem<String?>(
+                        value: null,
+                        child: Text(l10n.languageSystem),
+                      ),
+                      DropdownMenuItem<String?>(
+                        value: 'en',
+                        child: Text(l10n.languageEnglish),
+                      ),
+                      DropdownMenuItem<String?>(
+                        value: 'ar',
+                        child: Text(l10n.languageArabic),
+                      ),
+                    ],
+                    onChanged: (value) {
+                      ref.read(settingsProvider.notifier).setLocaleCode(value);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.cloud_sync_outlined),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          l10n.cloudBackendSectionTitle,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    isByoActive
+                        ? '${l10n.backendByoGcpTitle} (${settings.byoGcpConfig?.projectId ?? ''})'
+                        : l10n.backendDriveTitle,
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.tonalIcon(
+                        onPressed: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const ByoGcpSettingsScreen(),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.tune),
+                        label: Text(l10n.configureByoGcp),
+                      ),
+                      if (isByoActive)
+                        OutlinedButton.icon(
+                          onPressed: () => ref
+                              .read(settingsProvider.notifier)
+                              .revertToGoogleDriveBackend(),
+                          icon: const Icon(Icons.restore),
+                          label: Text(l10n.revertToGoogleDrive),
+                        ),
+                    ],
+                  ),
+                  const Divider(height: 24),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(l10n.backgroundSyncTitle),
+                    subtitle: Text(l10n.backgroundSyncSubtitle),
+                    value: settings.backgroundSyncEnabled,
+                    onChanged: (value) => ref
+                        .read(settingsProvider.notifier)
+                        .setBackgroundSyncEnabled(value),
                   ),
                 ],
               ),
@@ -488,9 +591,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     children: [
                       const Icon(Icons.import_export_outlined),
                       const SizedBox(width: 8),
-                      Text(
-                        'Export & Backup',
-                        style: Theme.of(context).textTheme.titleMedium,
+                      Expanded(
+                        child: Text(
+                          'Export & Backup',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
                       ),
                     ],
                   ),
@@ -534,9 +639,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     children: [
                       const Icon(Icons.verified_user_outlined),
                       const SizedBox(width: 8),
-                      Text(
-                        'Privacy & Zero-Limit Promise',
-                        style: Theme.of(context).textTheme.titleMedium,
+                      Expanded(
+                        child: Text(
+                          'Privacy & Zero-Limit Promise',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
                       ),
                     ],
                   ),
@@ -561,9 +668,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     children: [
                       const Icon(Icons.widgets_outlined),
                       const SizedBox(width: 8),
-                      Text(
-                        'Home Screen Widget',
-                        style: Theme.of(context).textTheme.titleMedium,
+                      Expanded(
+                        child: Text(
+                          'Home Screen Widget',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
                       ),
                     ],
                   ),
@@ -594,9 +703,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     children: [
                       const Icon(Icons.notifications_outlined),
                       const SizedBox(width: 8),
-                      Text(
-                        'Local Reminders',
-                        style: Theme.of(context).textTheme.titleMedium,
+                      Expanded(
+                        child: Text(
+                          'Local Reminders',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
                       ),
                     ],
                   ),
@@ -669,9 +780,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     children: [
                       const Icon(Icons.payments_outlined),
                       const SizedBox(width: 8),
-                      Text(
-                        'Payment Handle (UPI)',
-                        style: Theme.of(context).textTheme.titleMedium,
+                      Expanded(
+                        child: Text(
+                          'Payment Handle (UPI)',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
                       ),
                     ],
                   ),

@@ -430,7 +430,7 @@
 - **Phase / Sprint:** Phase 3 / Sprint 6
 - **Feature IDs:** `FEAT-P3-04`
 - **Role Owner:** `senior_developer`
-- **Target Files/Symbols:** `pubspec.yaml` (`firebase_core`, `cloud_firestore`), `lib/data/gcp_firestore_sync_repository.dart` (new), `lib/state/ledger_providers.dart` (`syncRepoProvider` dynamic backend switch), `docs/BYO_GCP_FIRESTORE_RULES.md` (new template)
+- **Target Files/Symbols:** `lib/data/gcp_firestore_sync_repository.dart` (new — Firestore v1 REST + Firebase IdentityToolkit REST per `ADR-008`, avoiding native gRPC bloat & `google-services.json` lock-in), `lib/state/ledger_providers.dart` (`syncRepoProvider` dynamic backend switch), `docs/BYO_GCP_FIRESTORE_RULES.md` (new template)
 - **Dependencies:** `ARCH-501`
 - **Objective Acceptance Criteria:**
   1. Implements `SyncRepository` against user-provided runtime Firebase/Firestore project config without breaking zero-setup Drive default.

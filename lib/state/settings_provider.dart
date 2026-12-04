@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/gcp_firestore_sync_repository.dart';
 import '../data/local_database.dart';
 import '../data/reminder_service.dart';
 import '../domain/models.dart';
@@ -17,6 +18,10 @@ class SettingsState {
     this.recurringRemindersEnabled = false,
     this.balanceDigestEnabled = false,
     this.balanceDigestCadenceDays = 7,
+    this.syncBackendType = SyncBackendType.googleDrive,
+    this.byoGcpConfig,
+    this.backgroundSyncEnabled = true,
+    this.localeCode,
     this.isLoaded = false,
   });
 
@@ -28,7 +33,17 @@ class SettingsState {
   final bool recurringRemindersEnabled;
   final bool balanceDigestEnabled;
   final int balanceDigestCadenceDays;
+  final SyncBackendType syncBackendType;
+  final ByoGcpConfig? byoGcpConfig;
+  final bool backgroundSyncEnabled;
+  final String? localeCode;
   final bool isLoaded;
+
+  Locale? get localeOverride {
+    final code = localeCode?.trim().toLowerCase();
+    if (code == null || code.isEmpty) return null;
+    return Locale(code);
+  }
 
   SettingsState copyWith({
     ThemeMode? themeMode,
@@ -39,6 +54,12 @@ class SettingsState {
     bool? recurringRemindersEnabled,
     bool? balanceDigestEnabled,
     int? balanceDigestCadenceDays,
+    SyncBackendType? syncBackendType,
+    ByoGcpConfig? byoGcpConfig,
+    bool clearByoGcpConfig = false,
+    bool? backgroundSyncEnabled,
+    String? localeCode,
+    bool clearLocaleCode = false,
     bool? isLoaded,
   }) {
     return SettingsState(
@@ -52,6 +73,12 @@ class SettingsState {
       balanceDigestEnabled: balanceDigestEnabled ?? this.balanceDigestEnabled,
       balanceDigestCadenceDays:
           balanceDigestCadenceDays ?? this.balanceDigestCadenceDays,
+      syncBackendType: syncBackendType ?? this.syncBackendType,
+      byoGcpConfig:
+          clearByoGcpConfig ? null : (byoGcpConfig ?? this.byoGcpConfig),
+      backgroundSyncEnabled:
+          backgroundSyncEnabled ?? this.backgroundSyncEnabled,
+      localeCode: clearLocaleCode ? null : (localeCode ?? this.localeCode),
       isLoaded: isLoaded ?? this.isLoaded,
     );
   }
@@ -72,6 +99,8 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
   static const String balanceDigestEnabledKey = 'balance_digest_enabled';
   static const String balanceDigestCadenceDaysKey =
       'balance_digest_cadence_days';
+  static const String backgroundSyncEnabledKey = 'background_sync_enabled';
+  static const String localeCodeKey = 'locale_code';
 
   static final RegExp _isoCurrencyRegex = RegExp(r'^[A-Z]{3}$');
 
@@ -87,11 +116,14 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
       final rawRecurring = await _db.getSetting(recurringRemindersEnabledKey);
       final rawDigest = await _db.getSetting(balanceDigestEnabledKey);
       final rawCadence = await _db.getSetting(balanceDigestCadenceDaysKey);
+      final rawBackgroundSync = await _db.getSetting(backgroundSyncEnabledKey);
+      final rawLocale = await _db.getSetting(localeCodeKey);
 
       final recurringPref =
           await _getReminderPrefSafe(ReminderService.recurringPrefId);
       final digestPref =
           await _getReminderPrefSafe(ReminderService.balanceDigestPrefId);
+      final adapterConfig = await _getSyncAdapterConfigSafe();
 
       final parsedTheme = _parseThemeMode(rawTheme);
       final normalizedCurrency = rawCurrency?.trim().toUpperCase() ?? '';
@@ -112,6 +144,23 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
           : digestPref?.cadenceDays;
       final resolvedCadence = (parsedCadence ?? 7).clamp(1, 365);
 
+      final parsedConfig =
+          ByoGcpConfig.tryFromJsonString(adapterConfig?.configJson);
+      final requestedBackend =
+          SyncBackendType.fromWireValue(adapterConfig?.backendType);
+      final resolvedBackend =
+          requestedBackend == SyncBackendType.gcpFirestore &&
+                  parsedConfig != null
+              ? SyncBackendType.gcpFirestore
+              : SyncBackendType.googleDrive;
+
+      final resolvedBgSync =
+          rawBackgroundSync == null ? true : rawBackgroundSync != 'false';
+      final cleanedLocale = rawLocale?.trim().toLowerCase();
+      final resolvedLocale = (cleanedLocale == 'en' || cleanedLocale == 'ar')
+          ? cleanedLocale
+          : null;
+
       if (!mounted) return;
       state = state.copyWith(
         themeMode: parsedTheme,
@@ -122,6 +171,11 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
         recurringRemindersEnabled: resolvedRecurring,
         balanceDigestEnabled: resolvedDigest,
         balanceDigestCadenceDays: resolvedCadence,
+        syncBackendType: resolvedBackend,
+        byoGcpConfig: parsedConfig,
+        backgroundSyncEnabled: resolvedBgSync,
+        localeCode: resolvedLocale,
+        clearLocaleCode: resolvedLocale == null,
         isLoaded: true,
       );
     } catch (_) {
@@ -274,6 +328,83 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
     );
     if (!mounted) return;
     state = state.copyWith(balanceDigestCadenceDays: days);
+  }
+
+  Future<void> setByoGcpBackend(ByoGcpConfig config) async {
+    final normalized = config.normalizedOrThrow();
+    await _upsertSyncAdapterConfigSafe(
+      SyncAdapterConfigRecord(
+        id: 'active',
+        backendType: SyncBackendType.gcpFirestore.wireValue,
+        configJson: normalized.toJsonString(),
+        updatedAtMillis: DateTime.now().toUtc().millisecondsSinceEpoch,
+      ),
+    );
+    if (!mounted) return;
+    state = state.copyWith(
+      syncBackendType: SyncBackendType.gcpFirestore,
+      byoGcpConfig: normalized,
+    );
+  }
+
+  Future<void> revertToGoogleDriveBackend({bool clearConfig = false}) async {
+    final savedJson = clearConfig ? null : state.byoGcpConfig?.toJsonString();
+    await _upsertSyncAdapterConfigSafe(
+      SyncAdapterConfigRecord(
+        id: 'active',
+        backendType: SyncBackendType.googleDrive.wireValue,
+        configJson: savedJson,
+        updatedAtMillis: DateTime.now().toUtc().millisecondsSinceEpoch,
+      ),
+    );
+    if (!mounted) return;
+    state = state.copyWith(
+      syncBackendType: SyncBackendType.googleDrive,
+      clearByoGcpConfig: clearConfig,
+    );
+  }
+
+  Future<void> setBackgroundSyncEnabled(bool enabled) async {
+    await _db.setSetting(
+      backgroundSyncEnabledKey,
+      enabled ? 'true' : 'false',
+    );
+    if (!mounted) return;
+    state = state.copyWith(backgroundSyncEnabled: enabled);
+  }
+
+  Future<void> setLocaleCode(String? localeCode) async {
+    final normalized = localeCode?.trim().toLowerCase();
+    if (normalized == null || normalized.isEmpty) {
+      await _db.setSetting(localeCodeKey, '');
+      if (!mounted) return;
+      state = state.copyWith(clearLocaleCode: true);
+      return;
+    }
+    if (normalized != 'en' && normalized != 'ar') {
+      throw FormatException('Unsupported locale code: $localeCode');
+    }
+    await _db.setSetting(localeCodeKey, normalized);
+    if (!mounted) return;
+    state = state.copyWith(localeCode: normalized);
+  }
+
+  Future<SyncAdapterConfigRecord?> _getSyncAdapterConfigSafe() async {
+    try {
+      return await _db.getSyncAdapterConfig();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _upsertSyncAdapterConfigSafe(
+    SyncAdapterConfigRecord record,
+  ) async {
+    try {
+      await _db.upsertSyncAdapterConfig(record);
+    } catch (_) {
+      // Minimal test schemas may omit sync_adapter_config.
+    }
   }
 
   Future<ReminderPrefRecord?> _getReminderPrefSafe(String id) async {

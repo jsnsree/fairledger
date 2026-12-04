@@ -1207,9 +1207,9 @@ class _MemberSummaryCard extends StatelessWidget {
             currency: summary.currency,
           ).format(showSign: true);
     final netColor = member.netMinor > 0
-        ? FairLedgerTheme.positiveColor
+        ? FairLedgerTheme.positiveColorFor(Theme.of(context).brightness)
         : (member.netMinor < 0
-            ? FairLedgerTheme.negativeColor
+            ? FairLedgerTheme.negativeColorFor(Theme.of(context).brightness)
             : Theme.of(context).colorScheme.onSurfaceVariant);
 
     return ListTile(

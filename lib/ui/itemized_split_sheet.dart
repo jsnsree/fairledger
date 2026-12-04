@@ -643,7 +643,9 @@ class _ItemizedSplitSheetState extends ConsumerState<ItemizedSplitSheet> {
                             ).format(),
                             style: textTheme.titleLarge?.copyWith(
                               fontWeight: FontWeight.bold,
-                              color: FairLedgerTheme.positiveColor,
+                              color: FairLedgerTheme.positiveColorFor(
+                                Theme.of(context).brightness,
+                              ),
                             ),
                           ),
                         ],

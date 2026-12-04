@@ -1882,7 +1882,9 @@ class _AddExpenseSheetState extends ConsumerState<AddExpenseSheet> {
                   style: TextStyle(
                     color: liveStatus.isError
                         ? Theme.of(context).colorScheme.onErrorContainer
-                        : FairLedgerTheme.positiveColor,
+                        : FairLedgerTheme.positiveColorFor(
+                            Theme.of(context).brightness,
+                          ),
                     fontWeight: FontWeight.w600,
                   ),
                 ),

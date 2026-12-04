@@ -11,6 +11,9 @@ import '../domain/money.dart';
 import '../state/ledger_providers.dart';
 import '../state/settings_provider.dart';
 import 'add_expense_sheet.dart';
+import '../data/gcp_firestore_sync_repository.dart';
+import '../l10n/l10n_ext.dart';
+import 'byo_gcp_settings_screen.dart';
 import 'analytics_screen.dart';
 import 'display_name_helper.dart';
 import 'drive_picker_sheet.dart';
@@ -261,10 +264,11 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     });
 
     final state = ref.watch(ledgerProvider);
+    final l10n = context.l10n;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('FairLedger'),
+        title: Text(l10n.appTitle),
         actions: [
           if (state.isSyncing)
             const Padding(
@@ -276,36 +280,48 @@ class _HomeShellState extends ConsumerState<HomeShell> {
               ),
             )
           else
-            IconButton(
-              tooltip: 'Sync to Google Drive',
-              icon: Badge(
-                isLabelVisible: state.pendingOutboxCount > 0,
-                label: Text('${state.pendingOutboxCount}'),
-                child: const Icon(Icons.cloud_sync_outlined),
+            Semantics(
+              button: true,
+              label: l10n.semanticsSyncNowButton,
+              child: IconButton(
+                tooltip: 'Sync to Google Drive',
+                icon: Badge(
+                  isLabelVisible: state.pendingOutboxCount > 0,
+                  label: Text('${state.pendingOutboxCount}'),
+                  child: const Icon(Icons.cloud_sync_outlined),
+                ),
+                onPressed: () => ref.read(ledgerProvider.notifier).syncNow(),
               ),
-              onPressed: () => ref.read(ledgerProvider.notifier).syncNow(),
             ),
-          IconButton(
-            tooltip: 'Spending Analytics',
-            icon: const Icon(Icons.bar_chart),
-            onPressed: () {
-              Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => const AnalyticsScreen(),
-                ),
-              );
-            },
+          Semantics(
+            button: true,
+            label: l10n.navCharts,
+            child: IconButton(
+              tooltip: 'Spending Analytics',
+              icon: const Icon(Icons.bar_chart),
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const AnalyticsScreen(),
+                  ),
+                );
+              },
+            ),
           ),
-          IconButton(
-            tooltip: 'Settings',
-            icon: const Icon(Icons.settings_outlined),
-            onPressed: () {
-              Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => const SettingsScreen(),
-                ),
-              );
-            },
+          Semantics(
+            button: true,
+            label: l10n.navSettings,
+            child: IconButton(
+              tooltip: l10n.navSettings,
+              icon: const Icon(Icons.settings_outlined),
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const SettingsScreen(),
+                  ),
+                );
+              },
+            ),
           ),
         ],
       ),
@@ -328,23 +344,23 @@ class _HomeShellState extends ConsumerState<HomeShell> {
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tabIndex,
         onDestinationSelected: (i) => setState(() => _tabIndex = i),
-        destinations: const [
+        destinations: [
           NavigationDestination(
-            icon: Icon(Icons.groups_outlined),
-            selectedIcon: Icon(Icons.groups),
-            label: 'Groups',
+            icon: const Icon(Icons.groups_outlined),
+            selectedIcon: const Icon(Icons.groups),
+            label: l10n.navGroups,
           ),
           NavigationDestination(
-            icon: Icon(Icons.people_outline),
-            selectedIcon: Icon(Icons.people),
-            label: 'Friends',
+            icon: const Icon(Icons.people_outline),
+            selectedIcon: const Icon(Icons.people),
+            label: l10n.navFriends,
           ),
           NavigationDestination(
-            icon: Icon(Icons.receipt_long_outlined),
-            selectedIcon: Icon(Icons.receipt_long),
-            label: 'Activity',
+            icon: const Icon(Icons.receipt_long_outlined),
+            selectedIcon: const Icon(Icons.receipt_long),
+            label: l10n.navActivity,
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.cloud_done_outlined),
             selectedIcon: Icon(Icons.cloud_done),
             label: 'Google Cloud',
@@ -752,32 +768,49 @@ class _GroupsTabState extends State<_GroupsTab> {
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 88),
       children: [
         if (state.hasUnmergedLocalData) _UnmergedOfflineBanner(state: state),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Overall Balance (Unlimited & Free)',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 8),
-                if (myBalances.isEmpty)
-                  const Text('You are all settled up.')
-                else
-                  for (final entry in myBalances.entries)
-                    Text(
-                      Money(minorUnits: entry.value, currency: entry.key)
-                          .format(showSign: true),
-                      style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                            color: entry.value >= 0
-                                ? FairLedgerTheme.positiveColor
-                                : FairLedgerTheme.negativeColor,
-                            fontWeight: FontWeight.bold,
-                          ),
-                    ),
-              ],
+        Semantics(
+          container: true,
+          label: context.l10n.semanticsNetBalance(
+            myBalances.isEmpty
+                ? context.l10n.settledUpLabel
+                : myBalances.entries
+                    .map(
+                      (e) =>
+                          '${e.value >= 0 ? context.l10n.youAreOwedLabel : context.l10n.youOweLabel} ${Money(minorUnits: e.value, currency: e.key).format(showSign: true)}',
+                    )
+                    .join(', '),
+          ),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Overall Balance (Unlimited & Free)',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 8),
+                  if (myBalances.isEmpty)
+                    const Text('You are all settled up.')
+                  else
+                    for (final entry in myBalances.entries)
+                      Text(
+                        '${Money(minorUnits: entry.value, currency: entry.key).format(showSign: true)} '
+                        '(${entry.value >= 0 ? context.l10n.youAreOwedLabel : context.l10n.youOweLabel})',
+                        style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                              color: entry.value >= 0
+                                  ? FairLedgerTheme.positiveColorFor(
+                                      Theme.of(context).brightness,
+                                    )
+                                  : FairLedgerTheme.negativeColorFor(
+                                      Theme.of(context).brightness,
+                                    ),
+                              fontWeight: FontWeight.bold,
+                            ),
+                      ),
+                ],
+              ),
             ),
           ),
         ),
@@ -851,40 +884,53 @@ class _GroupsTabState extends State<_GroupsTab> {
                 subtitle: Text(
                   '${row.group.memberIds.length} members • ${row.group.defaultCurrency}',
                 ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (row.standing.isEmpty)
-                      Text(
-                        'settled up',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      )
-                    else
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          for (final entry in row.standing.entries)
-                            Text(
-                              Money(
-                                minorUnits: entry.value,
-                                currency: entry.key,
-                              ).format(showSign: true),
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .labelMedium
-                                  ?.copyWith(
-                                    color: entry.value >= 0
-                                        ? FairLedgerTheme.positiveColor
-                                        : FairLedgerTheme.negativeColor,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                            ),
-                        ],
-                      ),
-                    const SizedBox(width: 4),
-                    const Icon(Icons.chevron_right),
-                  ],
+                trailing: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 160),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (row.standing.isEmpty)
+                        Flexible(
+                          child: Text(
+                            'settled up',
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        )
+                      else
+                        Flexible(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              for (final entry in row.standing.entries)
+                                Text(
+                                  Money(
+                                    minorUnits: entry.value,
+                                    currency: entry.key,
+                                  ).format(showSign: true),
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .labelMedium
+                                      ?.copyWith(
+                                        color: entry.value >= 0
+                                            ? FairLedgerTheme.positiveColorFor(
+                                                Theme.of(context).brightness,
+                                              )
+                                            : FairLedgerTheme.negativeColorFor(
+                                                Theme.of(context).brightness,
+                                              ),
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      const SizedBox(width: 4),
+                      const Icon(Icons.chevron_right),
+                    ],
+                  ),
                 ),
                 onTap: () {
                   Navigator.of(context).push(
@@ -950,8 +996,12 @@ class _FriendsTab extends StatelessWidget {
                         .join(' • '),
                     style: TextStyle(
                       color: totals.values.first >= 0
-                          ? FairLedgerTheme.positiveColor
-                          : FairLedgerTheme.negativeColor,
+                          ? FairLedgerTheme.positiveColorFor(
+                              Theme.of(context).brightness,
+                            )
+                          : FairLedgerTheme.negativeColorFor(
+                              Theme.of(context).brightness,
+                            ),
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -1283,6 +1333,9 @@ class _CloudTab extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final user = state.currentUser;
     final report = state.lastSyncReport;
+    final settings = ref.watch(settingsProvider);
+    final l10n = context.l10n;
+    final isByoGcp = settings.syncBackendType == SyncBackendType.gcpFirestore;
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -1295,12 +1348,34 @@ class _CloudTab extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Your Own Google Cloud Storage',
+                  isByoGcp
+                      ? l10n.backendByoGcpTitle
+                      : 'Your Own Google Cloud Storage',
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
                 const SizedBox(height: 8),
-                const Text(
-                  'All expenses, groups, and receipts stay on your device and sync directly to your own Google Drive (drive.file scope). No developer servers or daily limits.',
+                Text(
+                  isByoGcp
+                      ? 'Syncing to your BYO-GCP Firestore project "${settings.byoGcpConfig?.projectId ?? ''}".'
+                      : 'All expenses, groups, and receipts stay on your device and sync directly to your own Google Drive (drive.file scope). No developer servers or daily limits.',
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const ByoGcpSettingsScreen(),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.tune),
+                      label: Text(l10n.configureByoGcp),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 16),
                 if (user == null)

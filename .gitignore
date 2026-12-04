@@ -5,6 +5,7 @@
 .pub/
 build/
 pubspec.lock
+lib/l10n/generated/
 
 # IDE
 .idea/

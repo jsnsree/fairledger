@@ -3,9 +3,11 @@ import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/background_sync_worker.dart';
 import '../data/encrypted_sync_repository.dart';
 import '../data/export_service.dart';
 import '../data/fx_rate_service.dart';
+import '../data/gcp_firestore_sync_repository.dart';
 import '../data/google_drive_sync_repository.dart';
 import '../data/key_vault_service.dart';
 import '../data/ledger_coordinator.dart';
@@ -21,6 +23,15 @@ import '../domain/models.dart';
 import '../domain/money.dart';
 import 'settings_provider.dart';
 
+export '../data/gcp_firestore_sync_repository.dart'
+    show
+        ByoGcpConfig,
+        ByoGcpConfigException,
+        ByoGcpConnectionTestResult,
+        FirestoreTransport,
+        GcpFirestoreSyncRepository,
+        InMemoryFirestoreTransport,
+        SyncBackendType;
 export '../data/key_vault_service.dart'
     show GroupKeyBundle, MissingGroupEncryptionKeyException;
 export '../data/reminder_service.dart' show ReminderSyncStatus;
@@ -71,8 +82,43 @@ final keyVaultServiceProvider = Provider<KeyVaultService>(
   ),
 );
 
+final firestoreTransportProvider = Provider<FirestoreTransport>(
+  (ref) => HttpFirestoreTransport(),
+);
+
+final backgroundWorkSchedulerProvider = Provider<BackgroundWorkScheduler>(
+  (ref) => WorkmanagerBackgroundScheduler(),
+);
+
+final backgroundSyncManagerProvider = Provider<BackgroundSyncManager>(
+  (ref) => BackgroundSyncManager(
+    localDb: ref.watch(localDbProvider),
+    scheduler: ref.watch(backgroundWorkSchedulerProvider),
+    secretStore: ref.watch(secureSecretStoreProvider),
+    activeForegroundCoordinator: ref.watch(coordinatorProvider),
+  ),
+);
+
 final rawSyncRepoProvider = Provider<SyncRepository>(
-  (ref) => GoogleDriveSyncRepository(),
+  (ref) {
+    final selection = ref.watch(
+      settingsProvider.select((s) => (s.syncBackendType, s.byoGcpConfig)),
+    );
+    final backend = selection.$1;
+    final config = selection.$2;
+    if (backend == SyncBackendType.gcpFirestore &&
+        config != null &&
+        config.isValid) {
+      return GcpFirestoreSyncRepository(
+        config: config,
+        transport: ref.watch(firestoreTransportProvider),
+        receiptFallback: config.useDriveForReceipts
+            ? GoogleDriveSyncRepository()
+            : null,
+      );
+    }
+    return GoogleDriveSyncRepository();
+  },
 );
 
 final syncRepoProvider = Provider<SyncRepository>(
@@ -224,6 +270,8 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
     KeyVaultService? keyVaultService,
     WidgetBridgeService? widgetBridgeService,
     ReminderService? reminderService,
+    BackgroundSyncManager? backgroundSyncManager,
+    FirestoreTransport? firestoreTransport,
     SettingsState Function()? readSettings,
   })  : _receiptOcrService = receiptOcrService,
         _fxRateService = fxRateService,
@@ -231,6 +279,8 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
         _keyVaultService = keyVaultService,
         _widgetBridgeService = widgetBridgeService,
         _reminderService = reminderService,
+        _backgroundSyncManager = backgroundSyncManager,
+        _firestoreTransport = firestoreTransport,
         _readSettings = readSettings,
         super(const LedgerState()) {
     refresh();
@@ -247,6 +297,8 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
   KeyVaultService? _keyVaultService;
   WidgetBridgeService? _widgetBridgeService;
   ReminderService? _reminderService;
+  final BackgroundSyncManager? _backgroundSyncManager;
+  final FirestoreTransport? _firestoreTransport;
   final SettingsState Function()? _readSettings;
   bool _isGeneratingRecurring = false;
 
@@ -367,6 +419,15 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
       }
 
       try {
+        await _backgroundSyncManager?.syncPeriodicRegistration(
+          enabled: settings.backgroundSyncEnabled,
+          pendingOutboxCount: snapshot.pendingOutboxCount,
+        );
+      } catch (_) {
+        // Non-fatal: missing workmanager plugin in tests must never fail UI loads.
+      }
+
+      try {
         final status = await reminderService.syncPreferencesAndSchedule(
           recurringEnabled: settings.recurringRemindersEnabled,
           balanceDigestEnabled: settings.balanceDigestEnabled,
@@ -405,6 +466,8 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
         await _getSettingSafe(SettingsNotifier.balanceDigestEnabledKey);
     final rawCadence =
         await _getSettingSafe(SettingsNotifier.balanceDigestCadenceDaysKey);
+    final rawBgSync =
+        await _getSettingSafe(SettingsNotifier.backgroundSyncEnabledKey);
 
     final fallbackCurrency = state.currentUser?.defaultCurrency ?? 'USD';
     final normalizedCurrency = rawCurrency?.trim().toUpperCase() ?? '';
@@ -417,6 +480,7 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
       balanceDigestEnabled: rawDigest == 'true',
       balanceDigestCadenceDays:
           (int.tryParse(rawCadence ?? '') ?? 7).clamp(1, 365),
+      backgroundSyncEnabled: rawBgSync == null ? true : rawBgSync != 'false',
       isLoaded: true,
     );
   }
@@ -993,6 +1057,31 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
     await refresh(generateDue: false);
     return result;
   }
+
+  Future<ByoGcpConnectionTestResult> testByoGcpConnection(
+    ByoGcpConfig config,
+  ) async {
+    try {
+      final repo = GcpFirestoreSyncRepository(
+        config: config,
+        transport: _firestoreTransport ?? HttpFirestoreTransport(),
+        testSignedInUser: state.currentUser,
+      );
+      return await repo.verifyConnection();
+    } on ByoGcpConfigException catch (e) {
+      return ByoGcpConnectionTestResult(
+        success: false,
+        projectId: config.projectId.trim(),
+        message: e.message,
+      );
+    } catch (e) {
+      return ByoGcpConnectionTestResult(
+        success: false,
+        projectId: config.projectId.trim(),
+        message: 'Connection test failed: $e',
+      );
+    }
+  }
 }
 
 final recurringRulesProvider = Provider<List<RecurringRule>>(
@@ -1019,6 +1108,8 @@ final ledgerProvider = StateNotifierProvider<LedgerNotifier, LedgerState>(
       keyVaultService: ref.watch(keyVaultServiceProvider),
       widgetBridgeService: ref.watch(widgetBridgeServiceProvider),
       reminderService: ref.watch(reminderServiceProvider),
+      backgroundSyncManager: ref.watch(backgroundSyncManagerProvider),
+      firestoreTransport: ref.watch(firestoreTransportProvider),
       readSettings: () => ref.read(settingsProvider),
     );
     ref.listen<SettingsState>(settingsProvider, (prev, next) {
@@ -1027,6 +1118,7 @@ final ledgerProvider = StateNotifierProvider<LedgerNotifier, LedgerState>(
           prev?.recurringRemindersEnabled != next.recurringRemindersEnabled ||
           prev?.balanceDigestEnabled != next.balanceDigestEnabled ||
           prev?.balanceDigestCadenceDays != next.balanceDigestCadenceDays ||
+          prev?.backgroundSyncEnabled != next.backgroundSyncEnabled ||
           (prev?.isLoaded != next.isLoaded && next.isLoaded)) {
         notifier.refreshWidgetAndReminders();
       }
