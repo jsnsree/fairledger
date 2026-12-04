@@ -44,6 +44,12 @@ jobs:
     needs: analyze_and_test
 
     steps:
+      - name: Free disk space for Android build
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
