@@ -14,7 +14,7 @@
 | **Sprint 1** | Phase 1 MVP Core Part 1 *(Code & CI Done; `QA-109` physical 2-device E2E pending)* | `ARCH-101`, `ARCH-102`, `CORE-103`, `DOM-106`, `UI-104`, `UI-105`, `QA-107`, `QA-108`, `QA-109` |
 | **Sprint 2** | Phase 1 MVP Core Part 2 *(Completed — CI Verified `d01b563`)* | `CORE-201`, `UI-202`, `UI-203`, `UI-204`, `QA-205` |
 | **Sprint 3** | Phase 2 Pro Part 1 (FX, Receipts, OCR) *(Completed — CI Verified `db4e591`)* | `ARCH-301`, `CORE-302`, `CORE-303`, `CORE-304`, `UI-305`, `QA-306` |
-| **Sprint 4** | Phase 2 Pro Part 2 (Itemized, Recurring, Charts, Export) | `DOM-401`, `CORE-402`, `CORE-403`, `UI-404`, `UI-405`, `QA-406` |
+| **Sprint 4** | Phase 2 Pro Part 2 (Itemized, Recurring, Charts, Export) *(Completed — CI Verified `62926bd`)* | `DOM-401`, `CORE-402`, `CORE-403`, `UI-404`, `UI-405`, `QA-406` |
 | **Sprint 5** | Phase 3 Polish Part 1 (Widgets, Reminders/UPI, E2EE) | `ARCH-501`, `CORE-502`, `UI-503`, `QA-504` |
 | **Sprint 6** | Phase 3 Polish Part 2 (BYO-GCP, Background Sync, i18n, Release) | `ARCH-601`, `CORE-602`, `UI-603`, `BA-604`, `QA-605` |
 
@@ -310,7 +310,7 @@
 
 ---
 
-## Sprint 4: Phase 2 Pro Part 2 — Itemized Splits, Recurring Bills, Charts & Export/Backup
+## Sprint 4: Phase 2 Pro Part 2 — Itemized Splits, Recurring Bills, Charts & Export/Backup *(Completed — CI Verified `62926bd`)*
 
 ### `DOM-401` — `ItemizedSplitCalculator` & Line-Item Persistence
 - **Phase / Sprint:** Phase 2 / Sprint 4

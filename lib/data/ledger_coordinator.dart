@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 import '../domain/hlc.dart';
 import '../domain/models.dart';
 import 'google_drive_sync_repository.dart';
+import 'key_vault_service.dart';
 import 'local_database.dart';
 import 'receipt_service.dart';
 import 'recurring_expense_engine.dart';
@@ -1065,6 +1066,7 @@ class LedgerCoordinator {
     var uploaded = 0;
     var downloaded = 0;
     final syncedFolderIds = <String>{};
+    final missingKeyGroupIds = <String>{};
 
     // 1. Reconcile local groups, provision offline invites, push outbox, and pull incrementally.
     final groups = await localDb.getGroups();
@@ -1096,32 +1098,36 @@ class LedgerCoordinator {
         await localDb.upsertGroupLww(group);
       }
 
-      await _reconcileOfflineInvites(
-        group: group,
-        folderId: folderId,
-        currentUserId: user.id,
-      );
-
-      final allPending = await localDb.getPendingOutbox(groupId: group.id);
-      final pending = allPending
-          .where((op) => op.authorId != LocalDatabase.localFallbackUserId)
-          .toList();
-      if (pending.isNotEmpty) {
-        await syncRepo.pushOperations(
-          remoteContainerId: folderId,
-          authorId: user.id,
-          operations: pending,
-        );
-        await localDb.clearOutboxIds(pending.map((o) => o.opId).toList());
-        uploaded += pending.length;
-      }
-
-      if (syncedFolderIds.add(folderId)) {
-        downloaded += await _pullAndApplyContainer(
+      try {
+        await _reconcileOfflineInvites(
+          group: group,
           folderId: folderId,
-          groupIdHint: group.id,
-          localUserId: user.id,
+          currentUserId: user.id,
         );
+
+        final allPending = await localDb.getPendingOutbox(groupId: group.id);
+        final pending = allPending
+            .where((op) => op.authorId != LocalDatabase.localFallbackUserId)
+            .toList();
+        if (pending.isNotEmpty) {
+          await syncRepo.pushOperations(
+            remoteContainerId: folderId,
+            authorId: user.id,
+            operations: pending,
+          );
+          await localDb.clearOutboxIds(pending.map((o) => o.opId).toList());
+          uploaded += pending.length;
+        }
+
+        if (syncedFolderIds.add(folderId)) {
+          downloaded += await _pullAndApplyContainer(
+            folderId: folderId,
+            groupIdHint: group.id,
+            localUserId: user.id,
+          );
+        }
+      } on MissingGroupEncryptionKeyException catch (e) {
+        missingKeyGroupIds.add(e.groupId);
       }
     }
 
@@ -1129,20 +1135,28 @@ class LedgerCoordinator {
     final sharedFolderIds = await syncRepo.discoverSharedGroupContainers();
     for (final folderId in sharedFolderIds) {
       if (!syncedFolderIds.add(folderId)) continue;
-      downloaded += await _pullAndApplyContainer(
-        folderId: folderId,
-        groupIdHint: null,
-        localUserId: user.id,
-      );
+      try {
+        downloaded += await _pullAndApplyContainer(
+          folderId: folderId,
+          groupIdHint: null,
+          localUserId: user.id,
+        );
+      } on MissingGroupEncryptionKeyException catch (e) {
+        missingKeyGroupIds.add(e.groupId);
+      }
     }
 
     // 3. Flush pending offline receipt uploads and emit updated expense ops.
-    uploaded += await _flushPendingReceiptUploads(user);
+    uploaded += await _flushPendingReceiptUploads(
+      user,
+      missingKeyGroupIds: missingKeyGroupIds,
+    );
 
     return SyncReport(
       uploadedOps: uploaded,
       downloadedOps: downloaded,
       syncedAtMillis: DateTime.now().toUtc().millisecondsSinceEpoch,
+      missingEncryptionKeyGroupIds: missingKeyGroupIds.toList()..sort(),
     );
   }
 
@@ -1181,7 +1195,10 @@ class LedgerCoordinator {
     return stored.localPath;
   }
 
-  Future<int> _flushPendingReceiptUploads(AppUser user) async {
+  Future<int> _flushPendingReceiptUploads(
+    AppUser user, {
+    Set<String>? missingKeyGroupIds,
+  }) async {
     final pending = await localDb.getPendingReceiptUploads();
     if (pending.isEmpty) return 0;
 
@@ -1244,6 +1261,9 @@ class LedgerCoordinator {
           receiptId: record.receiptId,
           jpegBytes: jpegBytes,
         );
+      } on MissingGroupEncryptionKeyException catch (e) {
+        missingKeyGroupIds?.add(e.groupId);
+        continue;
       } catch (_) {
         await localDb.markReceiptUploadFailed(
           receiptId: record.receiptId,

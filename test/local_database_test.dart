@@ -186,6 +186,36 @@ Future<void> _createV3Extras(Database db) async {
   ''');
 }
 
+Future<void> _createV4Extras(Database db) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS group_keys (
+      group_id TEXT PRIMARY KEY,
+      key_id TEXT NOT NULL,
+      is_e2ee_enabled INTEGER NOT NULL DEFAULT 0,
+      created_at_millis INTEGER NOT NULL
+    )
+  ''');
+
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS reminder_prefs (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      cadence_days INTEGER NOT NULL DEFAULT 7,
+      last_notified_millis INTEGER
+    )
+  ''');
+
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS sync_adapter_config (
+      id TEXT PRIMARY KEY,
+      backend_type TEXT NOT NULL DEFAULT 'google_drive',
+      config_json TEXT,
+      updated_at_millis INTEGER NOT NULL
+    )
+  ''');
+}
+
 Future<({Database rawDb, LocalDatabase localDb})> _openInMemoryV2Db() async {
   final rawDb = await databaseFactoryFfi.openDatabase(
     inMemoryDatabasePath,
@@ -196,6 +226,7 @@ Future<({Database rawDb, LocalDatabase localDb})> _openInMemoryV2Db() async {
         await _createV1Schema(db);
         await _createV2Extras(db);
         await _createV3Extras(db);
+        await _createV4Extras(db);
       },
     ),
   );
@@ -1482,6 +1513,154 @@ void main() {
       final outbox = await db.getPendingOutbox(groupId: canonicalId);
       final expOp = outbox.firstWhere((o) => o.type == SyncOpType.upsertExpense);
       expect(expOp.schemaVersion, 2);
+    });
+  });
+
+  group('SQLite v3 -> v4 migration & Phase 3 DAOs', () {
+    test('v3 -> v4 migration preserves v3 data, creates v4 tables, and is idempotent on re-run', () async {
+      final tempDir = Directory.systemTemp.createTempSync('fairledger_v3_v4_');
+      final prevPath = await databaseFactory.getDatabasesPath();
+      await databaseFactory.setDatabasesPath(tempDir.path);
+      addTearDown(() async {
+        await databaseFactory.setDatabasesPath(prevPath);
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      final dbFilePath = p.join(tempDir.path, 'fairledger.db');
+      final v3Db = await databaseFactoryFfi.openDatabase(
+        dbFilePath,
+        options: OpenDatabaseOptions(
+          version: 3,
+          singleInstance: false,
+          onCreate: (db, version) async {
+            await _createV1Schema(db);
+            await _createV2Extras(db);
+            await _createV3Extras(db);
+          },
+        ),
+      );
+      await v3Db.insert('groups', {
+        'id': 'g-v3',
+        'name': 'V3 Group',
+        'category': 'trip',
+        'default_currency': 'USD',
+        'member_ids_json': jsonEncode(['alice@example.com']),
+        'created_at_millis': 1700000000000,
+        'hlc_timestamp': '0001700000000000-0000-alice@example.com',
+        'drive_folder_id': 'drive-v3-folder',
+        'simplify_debts': 1,
+        'is_direct': 0,
+      });
+      await v3Db.close();
+
+      final upgradedLocalDb = LocalDatabase();
+      final upgradedRaw = await upgradedLocalDb.db;
+
+      final tables = (await upgradedRaw.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+      ))
+          .map((r) => r['name'] as String)
+          .toSet();
+      expect(
+        tables,
+        containsAll(['group_keys', 'reminder_prefs', 'sync_adapter_config']),
+      );
+      expect(
+        (await upgradedLocalDb.getGroupByDriveFolderId('drive-v3-folder'))?.id,
+        'g-v3',
+      );
+      expect(
+        await upgradedLocalDb.getGroupByDriveFolderId('missing-folder'),
+        isNull,
+      );
+
+      // Verify idempotency on forced re-run.
+      await upgradedRaw.execute('PRAGMA user_version = 3');
+      await upgradedRaw.close();
+
+      final reopenedLocalDb = LocalDatabase();
+      final reopenedRaw = await reopenedLocalDb.db;
+      addTearDown(() async => reopenedRaw.close());
+      expect((await reopenedLocalDb.getGroupById('g-v3'))?.name, 'V3 Group');
+    });
+
+    test('round-trips group_keys, reminder_prefs, sync_adapter_config, and migrateLocalIdentity re-keys group_keys', () async {
+      final opened = await _openInMemoryV2Db();
+      final rawDb = opened.rawDb;
+      final db = opened.localDb;
+      addTearDown(() async => rawDb.close());
+
+      await db.upsertGroupKeyMetadata(
+        const GroupKeyMetadata(
+          groupId: 'g-e2ee',
+          keyId: 'kid-1',
+          isE2eeEnabled: true,
+          createdAtMillis: 1000,
+        ),
+      );
+      final keyMeta = await db.getGroupKeyMetadata('g-e2ee');
+      expect(keyMeta?.keyId, 'kid-1');
+      expect(keyMeta?.isE2eeEnabled, isTrue);
+      expect((await db.getAllGroupKeyMetadata()).length, 1);
+
+      await db.upsertReminderPref(
+        const ReminderPrefRecord(
+          id: 'balance_digest',
+          type: 'balance_digest',
+          enabled: true,
+          cadenceDays: 7,
+          lastNotifiedMillis: 2000,
+        ),
+      );
+      final pref = await db.getReminderPref('balance_digest');
+      expect(pref?.enabled, isTrue);
+      expect(pref?.cadenceDays, 7);
+      expect((await db.getAllReminderPrefs()).length, 1);
+
+      await db.upsertSyncAdapterConfig(
+        const SyncAdapterConfigRecord(
+          backendType: 'byo_gcp_firestore',
+          configJson: '{"projectId":"my-proj"}',
+          updatedAtMillis: 3000,
+        ),
+      );
+      final adapterCfg = await db.getSyncAdapterConfig();
+      expect(adapterCfg?.backendType, 'byo_gcp_firestore');
+      expect(adapterCfg?.configJson, '{"projectId":"my-proj"}');
+
+      // Verify migrateLocalIdentity re-keys group_keys for temp direct groups.
+      const alice = 'alice@example.com';
+      const bob = 'bob@example.com';
+      final canonicalId = canonicalDirectGroupId(alice, bob);
+      await db.upsertGroupLww(
+        const ExpenseGroup(
+          id: 'temp-direct-e2ee',
+          name: 'Bob',
+          category: GroupCategory.friends,
+          defaultCurrency: 'USD',
+          memberIds: ['local_me', bob],
+          createdAtMillis: 1000,
+          hlcTimestamp: '0000000001000-0000-local_me',
+          isDirect: true,
+        ),
+      );
+      await db.upsertGroupKeyMetadata(
+        const GroupKeyMetadata(
+          groupId: 'temp-direct-e2ee',
+          keyId: 'kid-direct',
+          isE2eeEnabled: true,
+          createdAtMillis: 1500,
+        ),
+      );
+
+      await db.migrateLocalIdentity(alice, displayName: 'Alice');
+
+      expect(await db.getGroupKeyMetadata('temp-direct-e2ee'), isNull);
+      final migratedKeyMeta = await db.getGroupKeyMetadata(canonicalId);
+      expect(migratedKeyMeta?.keyId, 'kid-direct');
+      expect(migratedKeyMeta?.isE2eeEnabled, isTrue);
     });
   });
 }

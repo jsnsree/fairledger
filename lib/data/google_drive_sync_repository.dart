@@ -1005,6 +1005,7 @@ class GoogleDriveSyncRepository implements SyncRepository {
     final allOps = <SyncOperation>[];
     final updatedCursors = <RemoteCursorState>[];
     final missingAuthorizedFileIds = <String>[];
+    final encryptedLogs = <RemoteEncryptedLog>[];
     final visibleFileIds = <String>{};
     ExpenseGroup? discoveredGroup;
     final manifestReferencedFileIds = <String>[];
@@ -1120,12 +1121,27 @@ class GoogleDriveSyncRepository implements SyncRepository {
       );
       if (log == null) continue;
 
-      final parsedOps = _decodeMemberOps(log.rawBytes);
-      allOps.addAll(parsedOps);
-
       final authorKey = file.appProperties?['flAuthorHash'] ??
           _extractAuthorKeyFromName(file.name) ??
           fileId;
+
+      if (_isEncryptedEnvelope(log.rawBytes)) {
+        encryptedLogs.add(
+          RemoteEncryptedLog(
+            fileId: fileId,
+            authorKey: authorKey,
+            rawBytes: log.rawBytes,
+            headRevisionId: log.headRevisionId ?? file.headRevisionId,
+            md5Checksum: log.md5Checksum ?? file.md5Checksum,
+            compactionEpoch: remoteEpoch,
+          ),
+        );
+        continue;
+      }
+
+      final parsedOps = _decodeMemberOps(log.rawBytes);
+      allOps.addAll(parsedOps);
+
       final lastHlc =
           parsedOps.isNotEmpty ? parsedOps.last.hlcTimestamp : cursor?.lastHlc;
 
@@ -1156,7 +1172,18 @@ class GoogleDriveSyncRepository implements SyncRepository {
       updatedCursors: updatedCursors,
       missingAuthorizedFileIds: missingAuthorizedFileIds,
       discoveredGroup: discoveredGroup,
+      encryptedLogs: encryptedLogs,
     );
+  }
+
+  bool _isEncryptedEnvelope(Uint8List rawBytes) {
+    if (rawBytes.isEmpty) return false;
+    try {
+      final decoded = jsonDecode(utf8.decode(rawBytes));
+      return decoded is Map && decoded['encVersion'] == 1;
+    } on FormatException {
+      return false;
+    }
   }
 
   Future<RemoteMemberLog?> _tryReadWithAuthTracking({

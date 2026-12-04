@@ -27,6 +27,15 @@ Future<({Database rawDb, LocalDatabase localDb})> _openInMemoryDb() async {
             value TEXT NOT NULL
           )
         ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS reminder_prefs (
+            id TEXT PRIMARY KEY,
+            type TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            cadence_days INTEGER NOT NULL DEFAULT 7,
+            last_notified_millis INTEGER
+          )
+        ''');
       },
     ),
   );
@@ -59,12 +68,22 @@ void main() {
       expect(notifier.state.themeMode, ThemeMode.system);
       expect(notifier.state.defaultCurrency, 'USD');
       expect(notifier.state.displayName, '');
+      expect(notifier.state.hideWidgetAmounts, isFalse);
+      expect(notifier.state.paymentHandle, '');
+      expect(notifier.state.recurringRemindersEnabled, isFalse);
+      expect(notifier.state.balanceDigestEnabled, isFalse);
+      expect(notifier.state.balanceDigestCadenceDays, 7);
 
       await notifier.load();
       expect(notifier.state.isLoaded, isTrue);
       expect(notifier.state.themeMode, ThemeMode.system);
       expect(notifier.state.defaultCurrency, 'USD');
       expect(notifier.state.displayName, '');
+      expect(notifier.state.hideWidgetAmounts, isFalse);
+      expect(notifier.state.paymentHandle, '');
+      expect(notifier.state.recurringRemindersEnabled, isFalse);
+      expect(notifier.state.balanceDigestEnabled, isFalse);
+      expect(notifier.state.balanceDigestCadenceDays, 7);
     });
 
     test(
@@ -167,6 +186,94 @@ void main() {
       }
       expect(notifier.state.displayName, '');
       expect(await localDb.getUserById('alice@example.com'), isNull);
+    });
+
+    test(
+        'persists Phase 3 widget privacy, payment handle, and reminder preferences across restarts',
+        () async {
+      final notifier = SettingsNotifier(localDb);
+      addTearDown(notifier.dispose);
+      await notifier.load();
+
+      await notifier.setHideWidgetAmounts(true);
+      expect(notifier.state.hideWidgetAmounts, isTrue);
+      expect(
+        await localDb.getSetting(SettingsNotifier.hideWidgetAmountsKey),
+        'true',
+      );
+
+      await notifier.setPaymentHandle('  alice@okicici  ');
+      expect(notifier.state.paymentHandle, 'alice@okicici');
+      expect(
+        await localDb.getSetting(SettingsNotifier.paymentHandleKey),
+        'alice@okicici',
+      );
+
+      await notifier.setRecurringRemindersEnabled(true);
+      expect(notifier.state.recurringRemindersEnabled, isTrue);
+      final recurringPref = await localDb.getReminderPref('recurring');
+      expect(recurringPref, isNotNull);
+      expect(recurringPref!.enabled, isTrue);
+
+      await notifier.setBalanceDigestCadenceDays(14);
+      await notifier.setBalanceDigestEnabled(true);
+      expect(notifier.state.balanceDigestCadenceDays, 14);
+      expect(notifier.state.balanceDigestEnabled, isTrue);
+      final digestPref = await localDb.getReminderPref('balance_digest');
+      expect(digestPref, isNotNull);
+      expect(digestPref!.enabled, isTrue);
+      expect(digestPref.cadenceDays, 14);
+
+      // Reload fresh SettingsNotifier and verify all Phase 3 fields persist.
+      final reloaded = SettingsNotifier(localDb);
+      addTearDown(reloaded.dispose);
+      await reloaded.load();
+
+      expect(reloaded.state.hideWidgetAmounts, isTrue);
+      expect(reloaded.state.paymentHandle, 'alice@okicici');
+      expect(reloaded.state.recurringRemindersEnabled, isTrue);
+      expect(reloaded.state.balanceDigestEnabled, isTrue);
+      expect(reloaded.state.balanceDigestCadenceDays, 14);
+
+      // Clearing payment handle with empty/whitespace string succeeds.
+      await reloaded.setPaymentHandle('   ');
+      expect(reloaded.state.paymentHandle, '');
+
+      // Generic non-UPI handle without @ trims cleanly.
+      await reloaded.setPaymentHandle('  paypal.me/alice  ');
+      expect(reloaded.state.paymentHandle, 'paypal.me/alice');
+    });
+
+    test(
+        'rejects invalid UPI payment handles and out-of-range digest cadence days',
+        () async {
+      final notifier = SettingsNotifier(localDb);
+      addTearDown(notifier.dispose);
+      await notifier.load();
+
+      for (final badHandle in [
+        '@bank',
+        'alice@',
+        'alice @bank',
+        'alice@bank@upi',
+        'alice\nbank',
+      ]) {
+        await expectLater(
+          () => notifier.setPaymentHandle(badHandle),
+          throwsFormatException,
+          reason: 'Expected FormatException for paymentHandle "$badHandle"',
+        );
+      }
+      expect(notifier.state.paymentHandle, '');
+
+      for (final badDays in [0, -5, 366]) {
+        await expectLater(
+          () => notifier.setBalanceDigestCadenceDays(badDays),
+          throwsFormatException,
+          reason: 'Expected FormatException for cadenceDays $badDays',
+        );
+      }
+      expect(notifier.state.balanceDigestCadenceDays, 7);
     });
   });
 }

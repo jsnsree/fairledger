@@ -65,10 +65,14 @@ class SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   final TextEditingController _nameController = TextEditingController();
+  final TextEditingController _paymentHandleController = TextEditingController();
   bool _nameEdited = false;
+  bool _handleEdited = false;
   bool _savingName = false;
+  bool _savingHandle = false;
   bool _backupBusy = false;
   String? _nameError;
+  String? _handleError;
 
   @override
   void initState() {
@@ -79,11 +83,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ? settings.displayName
         : (ledger.currentUser?.displayName ?? '');
     _nameController.text = initialName;
+    _paymentHandleController.text = settings.paymentHandle;
   }
 
   @override
   void dispose() {
     _nameController.dispose();
+    _paymentHandleController.dispose();
     super.dispose();
   }
 
@@ -121,6 +127,37 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           _nameError = e is FormatException ? e.message : e.toString();
         });
       }
+    }
+  }
+
+  Future<void> _savePaymentHandle() async {
+    if (_savingHandle) return;
+    setState(() {
+      _handleError = null;
+      _savingHandle = true;
+    });
+
+    try {
+      await ref
+          .read(settingsProvider.notifier)
+          .setPaymentHandle(_paymentHandleController.text);
+      if (!mounted) return;
+      final saved = ref.read(settingsProvider).paymentHandle;
+      _paymentHandleController.text = saved;
+      setState(() => _savingHandle = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            saved.isEmpty ? 'Payment handle cleared' : 'Payment handle saved',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _savingHandle = false;
+        _handleError = e is FormatException ? e.message : e.toString();
+      });
     }
   }
 
@@ -229,6 +266,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           _nameController.text.isEmpty &&
           next.displayName.isNotEmpty) {
         _nameController.text = next.displayName;
+      }
+      if (!_handleEdited &&
+          _paymentHandleController.text.isEmpty &&
+          next.paymentHandle.isNotEmpty) {
+        _paymentHandleController.text = next.paymentHandle;
       }
     });
 
@@ -503,6 +545,157 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     'FairLedger v0.1.0+1\n\n'
                     'Your ledgers, receipts, and balances stay on your device in local SQLite and sync directly to your own Google Drive using least-privilege drive.file access. '
                     'There are no central developer servers, no ads, no tracking, and zero daily expense or group limits — 100% free forever.',
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.widgets_outlined),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Home Screen Widget',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Hide amounts on home screen widget'),
+                    subtitle: const Text(
+                      'Mask exact balances on lock screen and home widgets',
+                    ),
+                    value: settings.hideWidgetAmounts,
+                    onChanged: (value) => ref
+                        .read(settingsProvider.notifier)
+                        .setHideWidgetAmounts(value),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.notifications_outlined),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Local Reminders',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Recurring bill reminders'),
+                    subtitle: const Text(
+                      'On-device alerts for due recurring expenses',
+                    ),
+                    value: settings.recurringRemindersEnabled,
+                    onChanged: (value) => ref
+                        .read(settingsProvider.notifier)
+                        .setRecurringRemindersEnabled(value),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Unsettled balance digest'),
+                    subtitle: const Text(
+                      'Periodic local summary when you have unsettled balances',
+                    ),
+                    value: settings.balanceDigestEnabled,
+                    onChanged: (value) => ref
+                        .read(settingsProvider.notifier)
+                        .setBalanceDigestEnabled(value),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Digest cadence',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final days in const [3, 7, 14, 30])
+                        ChoiceChip(
+                          label: Text('$days days'),
+                          selected: settings.balanceDigestCadenceDays == days,
+                          onSelected: (_) => ref
+                              .read(settingsProvider.notifier)
+                              .setBalanceDigestCadenceDays(days),
+                        ),
+                    ],
+                  ),
+                  if (ledger.lastReminderSyncStatus?.permissionGranted ==
+                      false) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      'Notification permission is currently disabled on this device. Reminders will activate once permission is granted in system settings.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.payments_outlined),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Payment Handle (UPI)',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _paymentHandleController,
+                    onChanged: (_) {
+                      _handleEdited = true;
+                      if (_handleError != null) {
+                        setState(() => _handleError = null);
+                      }
+                    },
+                    decoration: InputDecoration(
+                      labelText: 'Payment handle / UPI ID (optional)',
+                      hintText: 'name@bank',
+                      border: const OutlineInputBorder(),
+                      errorText: _handleError,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: _savingHandle ? null : _savePaymentHandle,
+                    icon: const Icon(Icons.check),
+                    label: Text(_savingHandle ? 'Saving...' : 'Save Handle'),
                   ),
                 ],
               ),

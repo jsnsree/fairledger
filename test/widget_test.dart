@@ -3,14 +3,18 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:fairledger/data/encrypted_sync_repository.dart';
 import 'package:fairledger/data/export_service.dart';
 import 'package:fairledger/data/fx_rate_service.dart';
 import 'package:fairledger/data/google_drive_sync_repository.dart';
+import 'package:fairledger/data/key_vault_service.dart';
 import 'package:fairledger/data/local_database.dart';
 import 'package:fairledger/data/receipt_ocr_service.dart';
 import 'package:fairledger/data/receipt_service.dart';
 import 'package:fairledger/data/recurring_expense_engine.dart';
+import 'package:fairledger/data/reminder_service.dart';
 import 'package:fairledger/data/sync_repository.dart';
+import 'package:fairledger/data/widget_bridge_service.dart';
 import 'package:fairledger/domain/hlc.dart';
 import 'package:fairledger/domain/models.dart';
 import 'package:fairledger/main.dart';
@@ -18,6 +22,7 @@ import 'package:fairledger/state/ledger_providers.dart';
 import 'package:fairledger/state/settings_provider.dart';
 import 'package:fairledger/ui/add_expense_sheet.dart';
 import 'package:fairledger/ui/analytics_screen.dart';
+import 'package:fairledger/ui/e2ee_key_sheet.dart';
 import 'package:fairledger/ui/expense_detail_sheet.dart';
 import 'package:fairledger/ui/group_detail_screen.dart';
 import 'package:fairledger/ui/home_shell.dart';
@@ -36,6 +41,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
+import 'package:qr_flutter/qr_flutter.dart';
 import 'package:sqflite/sqflite.dart';
 
 class _FakeRemoteFile {
@@ -203,10 +209,63 @@ class _FakeWidgetSyncRepository implements SyncRepository {
     required String remoteContainerId,
     required Map<String, RemoteCursorState> knownCursors,
   }) async {
+    final folder = filesByFolder[remoteContainerId] ?? const {};
+    final allOps = <SyncOperation>[];
+    final updatedCursors = <RemoteCursorState>[];
+    final encryptedLogs = <RemoteEncryptedLog>[];
+
+    for (final file in folder.values) {
+      final cursor = knownCursors[file.fileId];
+      if (cursor != null &&
+          cursor.headRevisionId == file.revisionId &&
+          cursor.md5Checksum == file.md5Checksum &&
+          cursor.compactionEpoch == file.compactionEpoch) {
+        continue;
+      }
+      if (file.bytes.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(utf8.decode(file.bytes));
+          if (decoded is Map && decoded['encVersion'] == 1) {
+            encryptedLogs.add(
+              RemoteEncryptedLog(
+                fileId: file.fileId,
+                authorKey: file.authorKey,
+                rawBytes: Uint8List.fromList(file.bytes),
+                headRevisionId: file.revisionId,
+                md5Checksum: file.md5Checksum,
+                compactionEpoch: file.compactionEpoch,
+              ),
+            );
+            continue;
+          }
+          if (decoded is Map) {
+            final rawOps = decoded['operations'] as List<dynamic>? ?? const [];
+            final ops = rawOps
+                .map((r) => SyncOperation.fromJson(r as Map<String, dynamic>))
+                .toList();
+            allOps.addAll(ops);
+            updatedCursors.add(
+              RemoteCursorState(
+                fileId: file.fileId,
+                authorKey: file.authorKey,
+                headRevisionId: file.revisionId,
+                md5Checksum: file.md5Checksum,
+                compactionEpoch: file.compactionEpoch,
+                lastHlc: ops.isNotEmpty ? ops.last.hlcTimestamp : cursor?.lastHlc,
+              ),
+            );
+          }
+        } on FormatException {
+          // Ignore non-JSON files in fake container.
+        }
+      }
+    }
+
     return SyncPullResult(
-      operations: const [],
-      updatedCursors: const [],
+      operations: allOps,
+      updatedCursors: updatedCursors,
       discoveredGroup: groupMetadataByFolder[remoteContainerId],
+      encryptedLogs: encryptedLogs,
     );
   }
 
@@ -267,6 +326,9 @@ class _InMemoryLocalDatabase extends LocalDatabase {
   final Map<(String, String, String), FxRateRecord> _fxRates = {};
   final Map<String, ReceiptUploadRecord> _receiptUploads = {};
   final Map<String, RecurringRule> _recurringRules = {};
+  final Map<String, GroupKeyMetadata> _groupKeys = {};
+  final Map<String, ReminderPrefRecord> _reminderPrefs = {};
+  final Map<String, SyncAdapterConfigRecord> _syncAdapterConfigs = {};
 
   @override
   Future<T> runInTransaction<T>(
@@ -322,6 +384,19 @@ class _InMemoryLocalDatabase extends LocalDatabase {
     DatabaseExecutor? executor,
   }) async =>
       _groups[groupId];
+
+  @override
+  Future<ExpenseGroup?> getGroupByDriveFolderId(
+    String driveFolderId, {
+    DatabaseExecutor? executor,
+  }) async {
+    final trimmed = driveFolderId.trim();
+    if (trimmed.isEmpty) return null;
+    for (final g in _groups.values) {
+      if (g.driveFolderId == trimmed) return g;
+    }
+    return null;
+  }
 
   @override
   Future<bool> upsertExpenseLww(
@@ -805,6 +880,69 @@ class _InMemoryLocalDatabase extends LocalDatabase {
       outboxCount: outboxCount,
     );
   }
+
+  @override
+  Future<void> upsertGroupKeyMetadata(
+    GroupKeyMetadata metadata, {
+    DatabaseExecutor? executor,
+  }) async {
+    _groupKeys[metadata.groupId] = metadata;
+  }
+
+  @override
+  Future<GroupKeyMetadata?> getGroupKeyMetadata(
+    String groupId, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _groupKeys[groupId];
+
+  @override
+  Future<List<GroupKeyMetadata>> getAllGroupKeyMetadata({
+    DatabaseExecutor? executor,
+  }) async {
+    final list = _groupKeys.values.toList()
+      ..sort((a, b) => a.createdAtMillis.compareTo(b.createdAtMillis));
+    return list;
+  }
+
+  @override
+  Future<void> upsertReminderPref(
+    ReminderPrefRecord pref, {
+    DatabaseExecutor? executor,
+  }) async {
+    _reminderPrefs[pref.id] = pref;
+  }
+
+  @override
+  Future<ReminderPrefRecord?> getReminderPref(
+    String id, {
+    DatabaseExecutor? executor,
+  }) async =>
+      _reminderPrefs[id];
+
+  @override
+  Future<List<ReminderPrefRecord>> getAllReminderPrefs({
+    DatabaseExecutor? executor,
+  }) async {
+    final list = _reminderPrefs.values.toList()
+      ..sort((a, b) => a.id.compareTo(b.id));
+    return list;
+  }
+
+  @override
+  Future<void> upsertSyncAdapterConfig(
+    SyncAdapterConfigRecord config, {
+    DatabaseExecutor? executor,
+  }) async {
+    _syncAdapterConfigs[config.id] = config;
+  }
+
+  @override
+  Future<SyncAdapterConfigRecord?> getSyncAdapterConfig({
+    String id = 'active',
+    DatabaseExecutor? executor,
+  }) async =>
+      _syncAdapterConfigs[id];
 }
 
 Future<void> _settleFfi(
@@ -4029,6 +4167,737 @@ VISA ****4321 \$18.40
 
           expect(find.text('Ski Pass'), findsOneWidget);
           expect(find.text(r'$45.00'), findsOneWidget);
+        },
+      );
+    },
+  );
+
+  group(
+    'Sprint 5 Phase 3 Part 1 regression: E2EE QR, UPI Confirm Guard, Widget Privacy & Quick-Add',
+    () {
+      testWidgets(
+        'SettleUpSheet Pay via UPI enforces non-auto-settlement confirm guard and handles missing UPI app',
+        (tester) async {
+          setLargeViewport(tester);
+
+          const groupInr = ExpenseGroup(
+            id: 'g-s5-inr',
+            name: 'Goa Trip',
+            category: GroupCategory.trip,
+            defaultCurrency: 'INR',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 1000,
+            hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          );
+
+          final harness = await createHarness(
+            tester,
+            seed: (db) => db.upsertGroupLww(groupInr),
+          );
+          final secretStore = InMemorySecureSecretStore();
+          final widgetAdapter = InMemoryWidgetStorageAdapter();
+          addTearDown(widgetAdapter.dispose);
+          final notificationAdapter = InMemoryLocalNotificationAdapter();
+
+          final launchedUris = <Uri>[];
+          var shouldLaunch = true;
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                localDbProvider.overrideWithValue(harness.localDb),
+                rawSyncRepoProvider.overrideWithValue(harness.sync),
+                secureSecretStoreProvider.overrideWithValue(secretStore),
+                widgetBridgeServiceProvider.overrideWithValue(
+                  WidgetBridgeService(adapter: widgetAdapter),
+                ),
+                reminderServiceProvider.overrideWithValue(
+                  ReminderService(
+                    localDb: harness.localDb,
+                    adapter: notificationAdapter,
+                  ),
+                ),
+              ],
+              child: MaterialApp(
+                theme: FairLedgerTheme.light(),
+                home: Builder(
+                  builder: (context) => Scaffold(
+                    body: Center(
+                      child: ElevatedButton(
+                        onPressed: () {
+                          showModalBottomSheet<void>(
+                            context: context,
+                            isScrollControlled: true,
+                            builder: (_) => SettleUpSheet(
+                              group: groupInr,
+                              initialAmountMinor: 25050,
+                              launchPaymentUri: (uri) async {
+                                launchedUris.add(uri);
+                                return shouldLaunch;
+                              },
+                            ),
+                          );
+                        },
+                        child: const Text('Open Settle Sheet'),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.text('Open Settle Sheet')),
+              );
+              return container.read(ledgerProvider).groups.length == 1;
+            },
+          );
+
+          await tester.tap(find.text('Open Settle Sheet'));
+          await tester.pumpAndSettle();
+
+          await tester.ensureVisible(
+            _textFieldWithLabel('Recipient UPI ID (optional)'),
+          );
+          await tester.enterText(
+            _textFieldWithLabel('Recipient UPI ID (optional)'),
+            'alice@okaxis',
+          );
+          await tester.ensureVisible(find.text('Pay via UPI'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Pay via UPI'));
+          await tester.pumpAndSettle();
+
+          expect(launchedUris.length, 1);
+          final uri = launchedUris.single;
+          expect(uri.scheme, 'upi');
+          expect(uri.host, 'pay');
+          expect(uri.queryParameters['pa'], 'alice@okaxis');
+          expect(uri.queryParameters['am'], '250.50');
+          expect(uri.queryParameters['cu'], 'INR');
+
+          // Non-auto-settlement confirm guard: zero settlements persisted yet.
+          expect(
+            await harness.localDb.getSettlements(groupId: groupInr.id),
+            isEmpty,
+          );
+          expect(
+            find.text(
+              'Did your payment complete? Tap Confirm to record this settlement in FairLedger.',
+            ),
+            findsOneWidget,
+          );
+
+          // Cancel leaves DB empty.
+          await tester.tap(find.text('Cancel'));
+          await tester.pumpAndSettle();
+          expect(
+            await harness.localDb.getSettlements(groupId: groupInr.id),
+            isEmpty,
+          );
+
+          // Pay via UPI again and confirm -> saves exact UPI Settlement.
+          await tester.ensureVisible(find.text('Pay via UPI'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Pay via UPI'));
+          await tester.pumpAndSettle();
+
+          expect(launchedUris.length, 2);
+          expect(
+            find.text(
+              'Did your payment complete? Tap Confirm to record this settlement in FairLedger.',
+            ),
+            findsOneWidget,
+          );
+
+          await tester.tap(find.text('Mark as Paid in FairLedger'));
+          await _settleFfi(
+            tester,
+            until: () async =>
+                (await harness.localDb.getSettlements(groupId: groupInr.id))
+                    .length ==
+                1,
+          );
+
+          final saved =
+              await harness.localDb.getSettlements(groupId: groupInr.id);
+          expect(saved.single.amountMinor, 25050);
+          expect(saved.single.currency, 'INR');
+          expect(saved.single.method, 'UPI');
+
+          // Failed UPI launch shows "No UPI app found" SnackBar and does not open confirm dialog.
+          shouldLaunch = false;
+          ScaffoldMessenger.of(
+            tester.element(find.text('Open Settle Sheet')),
+          ).clearSnackBars();
+          await tester.tap(find.text('Open Settle Sheet'));
+          await tester.pumpAndSettle();
+
+          await tester.ensureVisible(
+            _textFieldWithLabel('Recipient UPI ID (optional)'),
+          );
+          await tester.enterText(
+            _textFieldWithLabel('Recipient UPI ID (optional)'),
+            'alice@okaxis',
+          );
+          await tester.ensureVisible(find.text('Pay via UPI'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Pay via UPI'));
+          await tester.pumpAndSettle();
+
+          expect(find.text('No UPI app found'), findsOneWidget);
+          expect(
+            find.text(
+              'Did your payment complete? Tap Confirm to record this settlement in FairLedger.',
+            ),
+            findsNothing,
+          );
+          expect(
+            (await harness.localDb.getSettlements(groupId: groupInr.id)).length,
+            1,
+          );
+        },
+      );
+
+      testWidgets(
+        'SettingsScreen masks widget balances, degrades cleanly when notification permission is denied, and validates UPI handle',
+        (tester) async {
+          setLargeViewport(tester);
+
+          const group = ExpenseGroup(
+            id: 'g-s5-settings',
+            name: 'House Expenses',
+            category: GroupCategory.home,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 1000,
+            hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          );
+
+          final harness = await createHarness(
+            tester,
+            seed: (db) async {
+              await db.upsertGroupLww(group);
+              await db.upsertExpenseLww(
+                const Expense(
+                  id: 'e-s5-net',
+                  groupId: 'g-s5-settings',
+                  title: 'Groceries',
+                  amountMinor: 5000,
+                  currency: 'USD',
+                  category: 'Food & Drink',
+                  expenseDateMillis: 1733097600000,
+                  splitMode: SplitMode.equal,
+                  payers: [
+                    ExpensePayer(userId: 'alice@example.com', paidMinor: 5000),
+                  ],
+                  splits: [
+                    ExpenseSplit(userId: 'alice@example.com', owedMinor: 2500),
+                    ExpenseSplit(userId: 'bob@example.com', owedMinor: 2500),
+                  ],
+                  updatedBy: 'alice@example.com',
+                  hlcTimestamp: '0001733097600000-0002-alice@example.com',
+                ),
+              );
+            },
+          );
+          final secretStore = InMemorySecureSecretStore();
+          final widgetAdapter = InMemoryWidgetStorageAdapter();
+          addTearDown(widgetAdapter.dispose);
+          final notificationAdapter = InMemoryLocalNotificationAdapter();
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                localDbProvider.overrideWithValue(harness.localDb),
+                rawSyncRepoProvider.overrideWithValue(harness.sync),
+                secureSecretStoreProvider.overrideWithValue(secretStore),
+                widgetBridgeServiceProvider.overrideWithValue(
+                  WidgetBridgeService(adapter: widgetAdapter),
+                ),
+                reminderServiceProvider.overrideWithValue(
+                  ReminderService(
+                    localDb: harness.localDb,
+                    adapter: notificationAdapter,
+                  ),
+                ),
+              ],
+              child: MaterialApp(
+                theme: FairLedgerTheme.light(),
+                home: const HomeShell(),
+              ),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(HomeShell)),
+              );
+              return container.read(ledgerProvider).expenses.length == 1 &&
+                  container.read(settingsProvider).isLoaded &&
+                  widgetAdapter.data[WidgetBridgeService.summaryTextKey] ==
+                      r'+$25.00 owed to you';
+            },
+          );
+
+          expect(
+            widgetAdapter.data[WidgetBridgeService.hideAmountsKey],
+            isFalse,
+          );
+
+          await tester.tap(find.byTooltip('Settings'));
+          await tester.pumpAndSettle();
+          expect(find.byType(SettingsScreen), findsOneWidget);
+
+          // Toggle "Hide amounts on home screen widget" ON.
+          await tester.scrollUntilVisible(
+            find.text('Hide amounts on home screen widget'),
+            200,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await tester.ensureVisible(
+            find.text('Hide amounts on home screen widget'),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Hide amounts on home screen widget'));
+          await _settleFfi(
+            tester,
+            until: () =>
+                widgetAdapter.data[WidgetBridgeService.hideAmountsKey] == true,
+          );
+
+          expect(
+            widgetAdapter.data[WidgetBridgeService.summaryTextKey],
+            'Balances hidden',
+          );
+          expect(widgetAdapter.data[WidgetBridgeService.netMinorKey], 0);
+          expect(
+            widgetAdapter.data[WidgetBridgeService.hideAmountsKey],
+            isTrue,
+          );
+
+          // Toggle "Recurring bill reminders" ON with denied OS permission.
+          notificationAdapter.permissionGranted = false;
+          await tester.scrollUntilVisible(
+            find.text('Recurring bill reminders'),
+            200,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await tester.ensureVisible(find.text('Recurring bill reminders'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Recurring bill reminders'));
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(SettingsScreen)),
+              );
+              return container
+                      .read(ledgerProvider)
+                      .lastReminderSyncStatus
+                      ?.permissionGranted ==
+                  false;
+            },
+          );
+
+          await tester.ensureVisible(
+            find.text(
+              'Notification permission is currently disabled on this device. Reminders will activate once permission is granted in system settings.',
+            ),
+          );
+          expect(
+            find.text(
+              'Notification permission is currently disabled on this device. Reminders will activate once permission is granted in system settings.',
+            ),
+            findsOneWidget,
+          );
+
+          // Invalid UPI handle shows inline error; valid handle saves cleanly.
+          await tester.scrollUntilVisible(
+            _textFieldWithLabel('Payment handle / UPI ID (optional)'),
+            200,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await tester.ensureVisible(
+            _textFieldWithLabel('Payment handle / UPI ID (optional)'),
+          );
+          await tester.pumpAndSettle();
+          await tester.enterText(
+            _textFieldWithLabel('Payment handle / UPI ID (optional)'),
+            'bad vpa@',
+          );
+          await tester.ensureVisible(find.text('Save Handle'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Save Handle'));
+          await tester.pumpAndSettle();
+
+          expect(find.textContaining('Invalid UPI VPA'), findsOneWidget);
+
+          ScaffoldMessenger.of(
+            tester.element(find.byType(SettingsScreen)),
+          ).clearSnackBars();
+          await tester.ensureVisible(
+            _textFieldWithLabel('Payment handle / UPI ID (optional)'),
+          );
+          await tester.enterText(
+            _textFieldWithLabel('Payment handle / UPI ID (optional)'),
+            'me@okhdfc',
+          );
+          await tester.ensureVisible(find.text('Save Handle'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Save Handle'));
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(SettingsScreen)),
+              );
+              return container.read(settingsProvider).paymentHandle ==
+                  'me@okhdfc';
+            },
+          );
+
+          expect(find.text('Payment handle saved'), findsOneWidget);
+          expect(find.textContaining('Invalid UPI VPA'), findsNothing);
+        },
+      );
+
+      testWidgets(
+        'E2EE create toggle shows Share QR and missing-key recovery banner imports URI to decrypt remote expense',
+        (tester) async {
+          setLargeViewport(tester);
+
+          const remoteGroup = ExpenseGroup(
+            id: 'g-s5-remote-e2ee',
+            name: 'Encrypted Alps',
+            category: GroupCategory.trip,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 1000,
+            hlcTimestamp: '0001733097600000-0001-bob@example.com',
+            driveFolderId: 'folder-s5-remote-e2ee',
+          );
+          const localExpense = Expense(
+            id: 'e-s5-local-intact',
+            groupId: 'g-s5-remote-e2ee',
+            title: 'Airport Shuttle',
+            amountMinor: 2000,
+            currency: 'USD',
+            category: 'Travel',
+            expenseDateMillis: 1733097600000,
+            splitMode: SplitMode.equal,
+            payers: [
+              ExpensePayer(userId: 'alice@example.com', paidMinor: 2000),
+            ],
+            splits: [
+              ExpenseSplit(userId: 'alice@example.com', owedMinor: 1000),
+              ExpenseSplit(userId: 'bob@example.com', owedMinor: 1000),
+            ],
+            updatedBy: 'alice@example.com',
+            hlcTimestamp: '0001733097600000-0002-alice@example.com',
+          );
+
+          final harness = await createHarness(
+            tester,
+            seed: (db) async {
+              await db.upsertGroupLww(remoteGroup);
+              await db.upsertExpenseLww(localExpense);
+            },
+          );
+
+          // Remote member (Bob) creates E2EE key and pushes an encrypted expense op.
+          final bobDb = _InMemoryLocalDatabase();
+          await bobDb.upsertGroupLww(remoteGroup);
+          final bobSecrets = InMemorySecureSecretStore();
+          final bobVault = KeyVaultService(
+            localDb: bobDb,
+            secretStore: bobSecrets,
+          );
+          final bobBundle =
+              await bobVault.generateAndEnableGroupKey(remoteGroup.id);
+          final bobShareUri = bobVault.buildShareUri(bobBundle);
+          final bobEncSync = EncryptedSyncRepository(
+            inner: harness.sync,
+            localDb: bobDb,
+            keyVault: bobVault,
+          );
+          await harness.sync.ensureGroupContainer(remoteGroup);
+
+          const remoteExpense = Expense(
+            id: 'e-s5-remote-secret',
+            groupId: 'g-s5-remote-e2ee',
+            title: 'Secret Chalet Stay',
+            amountMinor: 16000,
+            currency: 'USD',
+            category: 'Travel',
+            expenseDateMillis: 1733097605000,
+            splitMode: SplitMode.equal,
+            payers: [
+              ExpensePayer(userId: 'bob@example.com', paidMinor: 16000),
+            ],
+            splits: [
+              ExpenseSplit(userId: 'alice@example.com', owedMinor: 8000),
+              ExpenseSplit(userId: 'bob@example.com', owedMinor: 8000),
+            ],
+            updatedBy: 'bob@example.com',
+            hlcTimestamp: '0001733097605000-0001-bob@example.com',
+          );
+          await bobEncSync.pushOperations(
+            remoteContainerId: remoteGroup.driveFolderId!,
+            authorId: bob.id,
+            operations: [
+              SyncOperation(
+                opId: 'op-s5-remote-secret',
+                groupId: remoteGroup.id,
+                authorId: bob.id,
+                authorDisplayName: bob.displayName,
+                hlcTimestamp: remoteExpense.hlcTimestamp,
+                type: SyncOpType.upsertExpense,
+                payload: remoteExpense.toJson(),
+              ),
+            ],
+          );
+
+          final aliceSecrets = InMemorySecureSecretStore();
+          final widgetAdapter = InMemoryWidgetStorageAdapter();
+          addTearDown(widgetAdapter.dispose);
+          final notificationAdapter = InMemoryLocalNotificationAdapter();
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                localDbProvider.overrideWithValue(harness.localDb),
+                rawSyncRepoProvider.overrideWithValue(harness.sync),
+                secureSecretStoreProvider.overrideWithValue(aliceSecrets),
+                widgetBridgeServiceProvider.overrideWithValue(
+                  WidgetBridgeService(adapter: widgetAdapter),
+                ),
+                reminderServiceProvider.overrideWithValue(
+                  ReminderService(
+                    localDb: harness.localDb,
+                    adapter: notificationAdapter,
+                  ),
+                ),
+              ],
+              child: MaterialApp(
+                theme: FairLedgerTheme.light(),
+                home: const HomeShell(),
+              ),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(HomeShell)),
+              );
+              return container.read(ledgerProvider).groups.length == 1 &&
+                  container.read(settingsProvider).isLoaded;
+            },
+          );
+
+          // Part 1: Create new E2EE group and verify zero-knowledge warning + Share QR sheet.
+          await tester.tap(find.text('New Group'));
+          await tester.pumpAndSettle();
+
+          await tester.enterText(
+            _textFieldWithLabel('Group Name'),
+            'Vault Trip',
+          );
+          await tester.ensureVisible(
+            find.text('End-to-End Encryption (E2EE)'),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('End-to-End Encryption (E2EE)'));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.text(
+              'Zero-knowledge encryption: FairLedger has no servers and cannot recover lost group keys.',
+            ),
+            findsOneWidget,
+          );
+
+          await tester.ensureVisible(find.text('Create'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Create'));
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(HomeShell)),
+              );
+              return container.read(ledgerProvider).groups.length == 2;
+            },
+          );
+
+          await tester.ensureVisible(find.text('Vault Trip'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Vault Trip'));
+          await tester.pumpAndSettle();
+
+          expect(find.text('E2EE Active'), findsOneWidget);
+          await tester.tap(find.text('E2EE Active'));
+          await tester.pumpAndSettle();
+
+          expect(find.byType(E2eeKeySheet), findsOneWidget);
+          expect(find.byType(QrImageView), findsOneWidget);
+          expect(find.text('Copy Key Link'), findsOneWidget);
+
+          await tester.ensureVisible(find.text('Done'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Done'));
+          await tester.pumpAndSettle();
+
+          await tester.pageBack();
+          await tester.pumpAndSettle();
+
+          // Part 2: Sync remote E2EE group without key -> banner appears without corrupting local data.
+          await tester.tap(find.byTooltip('Sync to Google Drive'));
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(HomeShell)),
+              );
+              final st = container.read(ledgerProvider);
+              return !st.isSyncing &&
+                  st.missingEncryptionKeyGroupIds.contains(remoteGroup.id);
+            },
+          );
+
+          await tester.ensureVisible(find.text('Encrypted Alps'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Encrypted Alps'));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Group Encryption Key Required'), findsOneWidget);
+          expect(
+            find.text('Enter or Scan Group Encryption Key'),
+            findsOneWidget,
+          );
+          expect(find.text('Airport Shuttle'), findsOneWidget);
+          expect(find.text('Secret Chalet Stay'), findsNothing);
+
+          // Tap banner, paste Bob's fairledger://key URI, import, and verify auto-sync decrypts expense.
+          await tester.ensureVisible(
+            find.text('Enter or Scan Group Encryption Key'),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Enter or Scan Group Encryption Key'));
+          await tester.pumpAndSettle();
+
+          expect(find.byType(E2eeKeySheet), findsOneWidget);
+          await tester.ensureVisible(
+            _textFieldWithLabel('Group Encryption Key URI or Secret'),
+          );
+          await tester.enterText(
+            _textFieldWithLabel('Group Encryption Key URI or Secret'),
+            bobShareUri,
+          );
+          await tester.ensureVisible(find.text('Import Key'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Import Key'));
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(GroupDetailScreen)),
+              );
+              final st = container.read(ledgerProvider);
+              return !st.isSyncing &&
+                  st.missingEncryptionKeyGroupIds.isEmpty &&
+                  st.expenses.any((e) => e.id == 'e-s5-remote-secret');
+            },
+          );
+
+          expect(
+            find.text('Enter or Scan Group Encryption Key'),
+            findsNothing,
+          );
+          expect(find.text('E2EE Active'), findsOneWidget);
+          expect(find.text('Secret Chalet Stay'), findsOneWidget);
+          expect(find.text(r'$160.00'), findsOneWidget);
+          expect(find.text('Airport Shuttle'), findsOneWidget);
+        },
+      );
+
+      testWidgets(
+        'HomeShell Quick-Add widget deep link opens AddExpenseSheet automatically',
+        (tester) async {
+          setLargeViewport(tester);
+
+          const group = ExpenseGroup(
+            id: 'g-s5-quick',
+            name: 'Quick Dinner',
+            category: GroupCategory.friends,
+            defaultCurrency: 'USD',
+            memberIds: ['alice@example.com', 'bob@example.com'],
+            createdAtMillis: 1000,
+            hlcTimestamp: '0001733097600000-0001-alice@example.com',
+          );
+
+          final harness = await createHarness(
+            tester,
+            seed: (db) => db.upsertGroupLww(group),
+          );
+          final secretStore = InMemorySecureSecretStore();
+          final widgetAdapter = InMemoryWidgetStorageAdapter();
+          addTearDown(widgetAdapter.dispose);
+          final notificationAdapter = InMemoryLocalNotificationAdapter();
+
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                localDbProvider.overrideWithValue(harness.localDb),
+                rawSyncRepoProvider.overrideWithValue(harness.sync),
+                secureSecretStoreProvider.overrideWithValue(secretStore),
+                widgetBridgeServiceProvider.overrideWithValue(
+                  WidgetBridgeService(adapter: widgetAdapter),
+                ),
+                reminderServiceProvider.overrideWithValue(
+                  ReminderService(
+                    localDb: harness.localDb,
+                    adapter: notificationAdapter,
+                  ),
+                ),
+              ],
+              child: MaterialApp(
+                theme: FairLedgerTheme.light(),
+                home: const HomeShell(),
+              ),
+            ),
+          );
+
+          await _settleFfi(
+            tester,
+            until: () {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(HomeShell)),
+              );
+              return container.read(ledgerProvider).groups.length == 1 &&
+                  container.read(settingsProvider).isLoaded;
+            },
+          );
+
+          expect(find.byType(AddExpenseSheet), findsNothing);
+
+          widgetAdapter.emitWidgetClick(
+            Uri.parse('fairledger://quick-add?groupId=${group.id}'),
+          );
+          await tester.pump();
+          await tester.pumpAndSettle();
+
+          expect(find.byType(AddExpenseSheet), findsOneWidget);
+          expect(find.text('Add Expense'), findsOneWidget);
         },
       );
     },

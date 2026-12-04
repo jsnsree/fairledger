@@ -14,7 +14,7 @@
 | **Sprint 1** | Phase 1 | Core Sync Resolution (`drive.file`), Integrity, Edit/Delete & Friends Tab *(Code & CI Done; `QA-109` physical E2E pending)* | `ARCH-101`, `ARCH-102`, `CORE-103`, `DOM-106`, `UI-104`, `UI-105`, `QA-107`, `QA-108`, `QA-109` | Core Sync & Editing Gate |
 | **Sprint 2** | Phase 1 | Search, Filtering, App Settings, Group Editing & MVP Soak *(Completed — CI Run `47018401663`)* | `CORE-201`, `UI-202`, `UI-203`, `UI-204`, `QA-205` | **Phase 1 MVP Release Gate** *(Automated CI Passed)* |
 | **Sprint 3** | Phase 2 | Multi-Currency FX, Receipt Drive Upload & Free On-Device OCR *(Completed — CI Run `47183812860`)* | `ARCH-301`, `CORE-302`, `CORE-303`, `CORE-304`, `UI-305`, `QA-306` | FX/OCR Gate *(Passed)* |
-| **Sprint 4** | Phase 2 | Itemized Splits, Recurring Bills, Charts & CSV/PDF/JSON Export | `DOM-401`, `CORE-402`, `CORE-403`, `UI-404`, `UI-405`, `QA-406` | **Phase 2 Feature-Complete Free Gate** |
+| **Sprint 4** | Phase 2 | Itemized Splits, Recurring Bills, Charts & CSV/PDF/JSON Export *(Completed — CI Run `47193866174`)* | `DOM-401`, `CORE-402`, `CORE-403`, `UI-404`, `UI-405`, `QA-406` | **Phase 2 Feature-Complete Free Gate** *(Passed)* |
 | **Sprint 5** | Phase 3 | Quick-Add Widgets, Local Reminders, UPI Deep Links & E2EE | `ARCH-501`, `CORE-502`, `UI-503`, `QA-504` | Privacy & Ecosystem Gate |
 | **Sprint 6** | Phase 3 | BYO-GCP Firestore Adapter, Background Sync, a11y/i18n & Store Release | `ARCH-601`, `CORE-602`, `UI-603`, `BA-604`, `QA-605` | **Production Store & OAuth Gate** |
 
@@ -88,7 +88,7 @@
 
 ---
 
-### Sprint 4: Phase 2 Pro Part 2 — Itemized Splits, Recurring Bills, Charts & Export/Backup
+### Sprint 4: Phase 2 Pro Part 2 — Itemized Splits, Recurring Bills, Charts & Export/Backup *(Completed — CI Verified `62926bd`)*
 - **Sprint Goal:** Deliver itemized receipt splitting with proportional tax/tip, deterministic recurring expenses, spending analytics charts, and CSV/PDF/JSON export & restore—all included free.
 - **Prerequisites / Entry Criteria:** Sprint 3 DoD met (`ARCH-301` & OCR line-item draft stable).
 - **Ticket Allocation by Role:**

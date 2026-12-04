@@ -245,6 +245,7 @@ class _SharedFakeSyncRepository implements SyncRepository {
     final folder = _backend.filesByFolder[remoteContainerId] ?? const {};
     final allOps = <SyncOperation>[];
     final updatedCursors = <RemoteCursorState>[];
+    final encryptedLogs = <RemoteEncryptedLog>[];
 
     for (final file in folder.values) {
       final cursor = knownCursors[file.fileId];
@@ -256,6 +257,19 @@ class _SharedFakeSyncRepository implements SyncRepository {
       }
       final decoded =
           jsonDecode(utf8.decode(file.bytes)) as Map<String, dynamic>;
+      if (decoded['encVersion'] == 1) {
+        encryptedLogs.add(
+          RemoteEncryptedLog(
+            fileId: file.fileId,
+            authorKey: file.authorKey,
+            rawBytes: Uint8List.fromList(file.bytes),
+            headRevisionId: file.revisionId,
+            md5Checksum: file.md5Checksum,
+            compactionEpoch: file.compactionEpoch,
+          ),
+        );
+        continue;
+      }
       final rawOps = decoded['operations'] as List<dynamic>? ?? const [];
       final ops = rawOps
           .map((r) => SyncOperation.fromJson(r as Map<String, dynamic>))
@@ -278,6 +292,7 @@ class _SharedFakeSyncRepository implements SyncRepository {
       operations: allOps,
       updatedCursors: updatedCursors,
       discoveredGroup: _backend.groupMetadataByFolder[remoteContainerId],
+      encryptedLogs: encryptedLogs,
     );
   }
 
@@ -467,6 +482,31 @@ Future<({Database rawDb, LocalDatabase localDb})> _openInMemoryDb() async {
             is_paused INTEGER NOT NULL DEFAULT 0,
             is_deleted INTEGER NOT NULL DEFAULT 0,
             hlc_timestamp TEXT NOT NULL
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS group_keys (
+            group_id TEXT PRIMARY KEY,
+            key_id TEXT NOT NULL,
+            is_e2ee_enabled INTEGER NOT NULL DEFAULT 0,
+            created_at_millis INTEGER NOT NULL
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS reminder_prefs (
+            id TEXT PRIMARY KEY,
+            type TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            cadence_days INTEGER NOT NULL DEFAULT 7,
+            last_notified_millis INTEGER
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS sync_adapter_config (
+            id TEXT PRIMARY KEY,
+            backend_type TEXT NOT NULL DEFAULT 'google_drive',
+            config_json TEXT,
+            updated_at_millis INTEGER NOT NULL
           )
         ''');
       },

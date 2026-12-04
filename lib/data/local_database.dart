@@ -93,6 +93,50 @@ class ReceiptUploadRecord {
   final int createdAtMillis;
 }
 
+class GroupKeyMetadata {
+  const GroupKeyMetadata({
+    required this.groupId,
+    required this.keyId,
+    this.isE2eeEnabled = false,
+    required this.createdAtMillis,
+  });
+
+  final String groupId;
+  final String keyId;
+  final bool isE2eeEnabled;
+  final int createdAtMillis;
+}
+
+class ReminderPrefRecord {
+  const ReminderPrefRecord({
+    required this.id,
+    required this.type,
+    this.enabled = false,
+    this.cadenceDays = 7,
+    this.lastNotifiedMillis,
+  });
+
+  final String id;
+  final String type;
+  final bool enabled;
+  final int cadenceDays;
+  final int? lastNotifiedMillis;
+}
+
+class SyncAdapterConfigRecord {
+  const SyncAdapterConfigRecord({
+    this.id = 'active',
+    this.backendType = 'google_drive',
+    this.configJson,
+    required this.updatedAtMillis,
+  });
+
+  final String id;
+  final String backendType;
+  final String? configJson;
+  final int updatedAtMillis;
+}
+
 class LocalMeRecordCounts {
   const LocalMeRecordCounts({
     this.groupCount = 0,
@@ -137,7 +181,7 @@ class LocalDatabase {
       : _db = database,
         _uuid = uuid ?? const Uuid();
 
-  static const int schemaVersion = 3;
+  static const int schemaVersion = 4;
   static const String localFallbackUserId = 'local_me';
 
   Database? _db;
@@ -153,6 +197,7 @@ class LocalDatabase {
         await _createV1Schema(database);
         await _upgradeToV2(database);
         await _upgradeToV3(database);
+        await _upgradeToV4(database);
       },
       onUpgrade: (database, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -160,6 +205,9 @@ class LocalDatabase {
         }
         if (oldVersion < 3) {
           await _upgradeToV3(database);
+        }
+        if (oldVersion < 4) {
+          await _upgradeToV4(database);
         }
       },
     );
@@ -365,6 +413,36 @@ class LocalDatabase {
     ''');
   }
 
+  Future<void> _upgradeToV4(DatabaseExecutor database) async {
+    await database.execute('''
+      CREATE TABLE IF NOT EXISTS group_keys (
+        group_id TEXT PRIMARY KEY,
+        key_id TEXT NOT NULL,
+        is_e2ee_enabled INTEGER NOT NULL DEFAULT 0,
+        created_at_millis INTEGER NOT NULL
+      )
+    ''');
+
+    await database.execute('''
+      CREATE TABLE IF NOT EXISTS reminder_prefs (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        cadence_days INTEGER NOT NULL DEFAULT 7,
+        last_notified_millis INTEGER
+      )
+    ''');
+
+    await database.execute('''
+      CREATE TABLE IF NOT EXISTS sync_adapter_config (
+        id TEXT PRIMARY KEY,
+        backend_type TEXT NOT NULL DEFAULT 'google_drive',
+        config_json TEXT,
+        updated_at_millis INTEGER NOT NULL
+      )
+    ''');
+  }
+
   Future<bool> _tableExists(
     DatabaseExecutor database,
     String tableName,
@@ -530,6 +608,22 @@ class LocalDatabase {
       'groups',
       where: 'id = ?',
       whereArgs: [groupId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : _rowToGroup(rows.first);
+  }
+
+  Future<ExpenseGroup?> getGroupByDriveFolderId(
+    String driveFolderId, {
+    DatabaseExecutor? executor,
+  }) async {
+    final trimmed = driveFolderId.trim();
+    if (trimmed.isEmpty) return null;
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'groups',
+      where: 'drive_folder_id = ?',
+      whereArgs: [trimmed],
       limit: 1,
     );
     return rows.isEmpty ? null : _rowToGroup(rows.first);
@@ -1257,6 +1351,145 @@ class LocalDatabase {
     return rows.map(_rowToRecurringRule).toList();
   }
 
+  // --- Phase 3 DAOs (SQLite v4: group_keys, reminder_prefs, sync_adapter_config) ---
+
+  GroupKeyMetadata _rowToGroupKeyMetadata(Map<String, Object?> r) =>
+      GroupKeyMetadata(
+        groupId: r['group_id'] as String,
+        keyId: r['key_id'] as String,
+        isE2eeEnabled: ((r['is_e2ee_enabled'] as int?) ?? 0) == 1,
+        createdAtMillis: r['created_at_millis'] as int,
+      );
+
+  Future<void> upsertGroupKeyMetadata(
+    GroupKeyMetadata metadata, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    await exec.insert(
+      'group_keys',
+      {
+        'group_id': metadata.groupId,
+        'key_id': metadata.keyId,
+        'is_e2ee_enabled': metadata.isE2eeEnabled ? 1 : 0,
+        'created_at_millis': metadata.createdAtMillis,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<GroupKeyMetadata?> getGroupKeyMetadata(
+    String groupId, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'group_keys',
+      where: 'group_id = ?',
+      whereArgs: [groupId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : _rowToGroupKeyMetadata(rows.first);
+  }
+
+  Future<List<GroupKeyMetadata>> getAllGroupKeyMetadata({
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'group_keys',
+      orderBy: 'created_at_millis ASC',
+    );
+    return rows.map(_rowToGroupKeyMetadata).toList();
+  }
+
+  ReminderPrefRecord _rowToReminderPref(Map<String, Object?> r) =>
+      ReminderPrefRecord(
+        id: r['id'] as String,
+        type: r['type'] as String,
+        enabled: ((r['enabled'] as int?) ?? 0) == 1,
+        cadenceDays: (r['cadence_days'] as int?) ?? 7,
+        lastNotifiedMillis: r['last_notified_millis'] as int?,
+      );
+
+  Future<void> upsertReminderPref(
+    ReminderPrefRecord pref, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    await exec.insert(
+      'reminder_prefs',
+      {
+        'id': pref.id,
+        'type': pref.type,
+        'enabled': pref.enabled ? 1 : 0,
+        'cadence_days': pref.cadenceDays,
+        'last_notified_millis': pref.lastNotifiedMillis,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<ReminderPrefRecord?> getReminderPref(
+    String id, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'reminder_prefs',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : _rowToReminderPref(rows.first);
+  }
+
+  Future<List<ReminderPrefRecord>> getAllReminderPrefs({
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query('reminder_prefs', orderBy: 'id ASC');
+    return rows.map(_rowToReminderPref).toList();
+  }
+
+  Future<void> upsertSyncAdapterConfig(
+    SyncAdapterConfigRecord config, {
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    await exec.insert(
+      'sync_adapter_config',
+      {
+        'id': config.id,
+        'backend_type': config.backendType,
+        'config_json': config.configJson,
+        'updated_at_millis': config.updatedAtMillis,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<SyncAdapterConfigRecord?> getSyncAdapterConfig({
+    String id = 'active',
+    DatabaseExecutor? executor,
+  }) async {
+    final exec = await _executor(executor);
+    final rows = await exec.query(
+      'sync_adapter_config',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final r = rows.first;
+    return SyncAdapterConfigRecord(
+      id: r['id'] as String,
+      backendType: r['backend_type'] as String,
+      configJson: r['config_json'] as String?,
+      updatedAtMillis: r['updated_at_millis'] as int,
+    );
+  }
+
   /// Atomically merges a validated FairLedger JSON backup into SQLite using HLC LWW
   /// (or replaces local ledger state when [replaceExisting] is true).
   Future<BackupImportCounts> importBackupMerge({
@@ -1592,6 +1825,17 @@ class LocalDatabase {
               await txn.update(
                 'recurring_rules',
                 {'group_id': canonicalId},
+                where: 'group_id = ?',
+                whereArgs: [group.id],
+              );
+            }
+            if (await _tableExists(txn, 'group_keys')) {
+              await txn.rawUpdate(
+                'UPDATE OR IGNORE group_keys SET group_id = ? WHERE group_id = ?',
+                [canonicalId, group.id],
+              );
+              await txn.delete(
+                'group_keys',
                 where: 'group_id = ?',
                 whereArgs: [group.id],
               );

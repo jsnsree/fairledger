@@ -156,6 +156,31 @@ Future<({Database rawDb, LocalDatabase localDb})> _openInMemoryDb() async {
             hlc_timestamp TEXT NOT NULL
           )
         ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS group_keys (
+            group_id TEXT PRIMARY KEY,
+            key_id TEXT NOT NULL,
+            is_e2ee_enabled INTEGER NOT NULL DEFAULT 0,
+            created_at_millis INTEGER NOT NULL
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS reminder_prefs (
+            id TEXT PRIMARY KEY,
+            type TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            cadence_days INTEGER NOT NULL DEFAULT 7,
+            last_notified_millis INTEGER
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS sync_adapter_config (
+            id TEXT PRIMARY KEY,
+            backend_type TEXT NOT NULL DEFAULT 'google_drive',
+            config_json TEXT,
+            updated_at_millis INTEGER NOT NULL
+          )
+        ''');
       },
     ),
   );

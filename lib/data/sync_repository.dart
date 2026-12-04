@@ -7,11 +7,13 @@ class SyncReport {
     required this.uploadedOps,
     required this.downloadedOps,
     required this.syncedAtMillis,
+    this.missingEncryptionKeyGroupIds = const [],
   });
 
   final int uploadedOps;
   final int downloadedOps;
   final int syncedAtMillis;
+  final List<String> missingEncryptionKeyGroupIds;
 }
 
 class RemoteCursorState {
@@ -60,18 +62,38 @@ class RemoteRevisionConflictException implements Exception {
       : 'RemoteRevisionConflictException(fileId: $fileId): $message';
 }
 
+class RemoteEncryptedLog {
+  const RemoteEncryptedLog({
+    required this.fileId,
+    required this.authorKey,
+    required this.rawBytes,
+    this.headRevisionId,
+    this.md5Checksum,
+    this.compactionEpoch = 0,
+  });
+
+  final String fileId;
+  final String authorKey;
+  final Uint8List rawBytes;
+  final String? headRevisionId;
+  final String? md5Checksum;
+  final int compactionEpoch;
+}
+
 class SyncPullResult {
   const SyncPullResult({
     required this.operations,
     required this.updatedCursors,
     this.missingAuthorizedFileIds = const [],
     this.discoveredGroup,
+    this.encryptedLogs = const [],
   });
 
   final List<SyncOperation> operations;
   final List<RemoteCursorState> updatedCursors;
   final List<String> missingAuthorizedFileIds;
   final ExpenseGroup? discoveredGroup;
+  final List<RemoteEncryptedLog> encryptedLogs;
 }
 
 /// Storage-agnostic sync contract.

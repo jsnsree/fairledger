@@ -3,20 +3,38 @@ import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/encrypted_sync_repository.dart';
 import '../data/export_service.dart';
 import '../data/fx_rate_service.dart';
 import '../data/google_drive_sync_repository.dart';
+import '../data/key_vault_service.dart';
 import '../data/ledger_coordinator.dart';
 import '../data/local_database.dart';
 import '../data/receipt_ocr_service.dart';
 import '../data/receipt_service.dart';
 import '../data/recurring_expense_engine.dart';
+import '../data/reminder_service.dart';
 import '../data/sync_repository.dart';
+import '../data/widget_bridge_service.dart';
 import '../domain/debt_simplifier.dart';
 import '../domain/models.dart';
 import '../domain/money.dart';
+import 'settings_provider.dart';
+
+export '../data/key_vault_service.dart'
+    show GroupKeyBundle, MissingGroupEncryptionKeyException;
+export '../data/reminder_service.dart' show ReminderSyncStatus;
+export '../data/widget_bridge_service.dart' show WidgetSummaryPayload;
 
 final localDbProvider = Provider<LocalDatabase>((ref) => LocalDatabase());
+
+final widgetBridgeServiceProvider = Provider<WidgetBridgeService>(
+  (ref) => WidgetBridgeService(),
+);
+
+final reminderServiceProvider = Provider<ReminderService>(
+  (ref) => ReminderService(localDb: ref.watch(localDbProvider)),
+);
 
 final exportServiceProvider = Provider<ExportService>(
   (ref) => ExportService(localDb: ref.watch(localDbProvider)),
@@ -42,8 +60,27 @@ final receiptOcrServiceProvider = Provider<ReceiptOcrService>(
   },
 );
 
-final syncRepoProvider = Provider<SyncRepository>(
+final secureSecretStoreProvider = Provider<SecureSecretStore>(
+  (ref) => FlutterSecureSecretStore(),
+);
+
+final keyVaultServiceProvider = Provider<KeyVaultService>(
+  (ref) => KeyVaultService(
+    localDb: ref.watch(localDbProvider),
+    secretStore: ref.watch(secureSecretStoreProvider),
+  ),
+);
+
+final rawSyncRepoProvider = Provider<SyncRepository>(
   (ref) => GoogleDriveSyncRepository(),
+);
+
+final syncRepoProvider = Provider<SyncRepository>(
+  (ref) => EncryptedSyncRepository(
+    inner: ref.watch(rawSyncRepoProvider),
+    localDb: ref.watch(localDbProvider),
+    keyVault: ref.watch(keyVaultServiceProvider),
+  ),
 );
 
 final coordinatorProvider = Provider<LedgerCoordinator>(
@@ -87,6 +124,9 @@ class LedgerState {
     this.errorMessage,
     this.pendingLocalMigration,
     this.unmergedLocalCounts = const LocalMeRecordCounts(),
+    this.e2eeEnabledGroupIds = const {},
+    this.missingEncryptionKeyGroupIds = const [],
+    this.lastReminderSyncStatus,
   });
 
   final AppUser? currentUser;
@@ -101,6 +141,9 @@ class LedgerState {
   final String? errorMessage;
   final LocalMigrationPrompt? pendingLocalMigration;
   final LocalMeRecordCounts unmergedLocalCounts;
+  final Set<String> e2eeEnabledGroupIds;
+  final List<String> missingEncryptionKeyGroupIds;
+  final ReminderSyncStatus? lastReminderSyncStatus;
 
   String get activeUserId =>
       currentUser?.id ?? LocalDatabase.localFallbackUserId;
@@ -114,6 +157,11 @@ class LedgerState {
 
   bool get hasUnmergedLocalData =>
       currentUser != null && unmergedLocalCounts.hasAny;
+
+  bool get hasMissingEncryptionKeys => missingEncryptionKeyGroupIds.isNotEmpty;
+
+  bool isGroupE2eeEnabledLocal(String groupId) =>
+      e2eeEnabledGroupIds.contains(groupId);
 
   Map<String, Map<String, int>> get netBalancesByCurrency =>
       DebtSimplifier.computeNetBalances(
@@ -137,6 +185,9 @@ class LedgerState {
     LocalMigrationPrompt? pendingLocalMigration,
     bool clearPendingMigration = false,
     LocalMeRecordCounts? unmergedLocalCounts,
+    Set<String>? e2eeEnabledGroupIds,
+    List<String>? missingEncryptionKeyGroupIds,
+    ReminderSyncStatus? lastReminderSyncStatus,
   }) {
     return LedgerState(
       currentUser: clearUser ? null : (currentUser ?? this.currentUser),
@@ -153,6 +204,11 @@ class LedgerState {
           ? null
           : (pendingLocalMigration ?? this.pendingLocalMigration),
       unmergedLocalCounts: unmergedLocalCounts ?? this.unmergedLocalCounts,
+      e2eeEnabledGroupIds: e2eeEnabledGroupIds ?? this.e2eeEnabledGroupIds,
+      missingEncryptionKeyGroupIds:
+          missingEncryptionKeyGroupIds ?? this.missingEncryptionKeyGroupIds,
+      lastReminderSyncStatus:
+          lastReminderSyncStatus ?? this.lastReminderSyncStatus,
     );
   }
 }
@@ -165,9 +221,17 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
     ReceiptOcrService? receiptOcrService,
     FxRateService? fxRateService,
     ExportService? exportService,
+    KeyVaultService? keyVaultService,
+    WidgetBridgeService? widgetBridgeService,
+    ReminderService? reminderService,
+    SettingsState Function()? readSettings,
   })  : _receiptOcrService = receiptOcrService,
         _fxRateService = fxRateService,
         _exportService = exportService,
+        _keyVaultService = keyVaultService,
+        _widgetBridgeService = widgetBridgeService,
+        _reminderService = reminderService,
+        _readSettings = readSettings,
         super(const LedgerState()) {
     refresh();
   }
@@ -180,12 +244,25 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
   FxRateService? _fxRateService;
   bool _ownsFxRateService = false;
   ExportService? _exportService;
+  KeyVaultService? _keyVaultService;
+  WidgetBridgeService? _widgetBridgeService;
+  ReminderService? _reminderService;
+  final SettingsState Function()? _readSettings;
   bool _isGeneratingRecurring = false;
 
   ReceiptService get receiptService => _coordinator.receiptService;
 
   ExportService get exportService =>
       _exportService ??= ExportService(localDb: _db);
+
+  KeyVaultService get keyVaultService =>
+      _keyVaultService ??= KeyVaultService(localDb: _db);
+
+  WidgetBridgeService get widgetBridgeService =>
+      _widgetBridgeService ??= WidgetBridgeService();
+
+  ReminderService get reminderService =>
+      _reminderService ??= ReminderService(localDb: _db);
 
   FxRateService get fxRateService {
     final existing = _fxRateService;
@@ -238,7 +315,13 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
       final recurringRules = await _db.getRecurringRules();
       final outbox = await _db.getPendingOutbox();
       final localMeCounts = await _db.countLocalMeRecords();
+      final groupKeys = await _db.getAllGroupKeyMetadata();
+      final e2eeEnabledIds = {
+        for (final k in groupKeys)
+          if (k.isE2eeEnabled) k.groupId,
+      };
 
+      if (!mounted) return;
       state = state.copyWith(
         currentUser: user,
         clearUser: user == null,
@@ -249,10 +332,100 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
         recurringRules: recurringRules,
         pendingOutboxCount: outbox.length,
         unmergedLocalCounts: localMeCounts,
+        e2eeEnabledGroupIds: e2eeEnabledIds,
         clearError: true,
       );
+
+      await _refreshWidgetAndReminders();
     } catch (e) {
+      if (!mounted) return;
       state = state.copyWith(errorMessage: e.toString());
+    }
+  }
+
+  Future<ReminderSyncStatus?> refreshWidgetAndReminders() =>
+      _refreshWidgetAndReminders();
+
+  Future<ReminderSyncStatus?> _refreshWidgetAndReminders() async {
+    if (!mounted) return null;
+    try {
+      final settings = await _resolveEffectiveSettings();
+      if (!mounted) return null;
+      final snapshot = state;
+
+      try {
+        await widgetBridgeService.pushSummary(
+          groups: snapshot.groups,
+          expenses: snapshot.expenses,
+          settlements: snapshot.settlements,
+          activeUserId: snapshot.activeUserId,
+          primaryCurrency: settings.defaultCurrency,
+          hideAmounts: settings.hideWidgetAmounts,
+        );
+      } catch (_) {
+        // Non-fatal: missing platform widget plugin must never fail UI loads.
+      }
+
+      try {
+        final status = await reminderService.syncPreferencesAndSchedule(
+          recurringEnabled: settings.recurringRemindersEnabled,
+          balanceDigestEnabled: settings.balanceDigestEnabled,
+          digestCadenceDays: settings.balanceDigestCadenceDays,
+          recurringRules: snapshot.recurringRules,
+          groups: snapshot.groups,
+          expenses: snapshot.expenses,
+          settlements: snapshot.settlements,
+          activeUserId: snapshot.activeUserId,
+        );
+        if (mounted) {
+          state = state.copyWith(lastReminderSyncStatus: status);
+        }
+        return status;
+      } catch (_) {
+        // Non-fatal: missing notification plugin/table must never fail UI loads.
+        return null;
+      }
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<SettingsState> _resolveEffectiveSettings() async {
+    final loaded = _readSettings?.call();
+    if (loaded != null && loaded.isLoaded) {
+      return loaded;
+    }
+
+    final rawCurrency =
+        await _getSettingSafe(SettingsNotifier.defaultCurrencyKey);
+    final rawHide = await _getSettingSafe(SettingsNotifier.hideWidgetAmountsKey);
+    final rawRecurring =
+        await _getSettingSafe(SettingsNotifier.recurringRemindersEnabledKey);
+    final rawDigest =
+        await _getSettingSafe(SettingsNotifier.balanceDigestEnabledKey);
+    final rawCadence =
+        await _getSettingSafe(SettingsNotifier.balanceDigestCadenceDaysKey);
+
+    final fallbackCurrency = state.currentUser?.defaultCurrency ?? 'USD';
+    final normalizedCurrency = rawCurrency?.trim().toUpperCase() ?? '';
+    return SettingsState(
+      defaultCurrency: normalizedCurrency.isNotEmpty
+          ? normalizedCurrency
+          : fallbackCurrency,
+      hideWidgetAmounts: rawHide == 'true',
+      recurringRemindersEnabled: rawRecurring == 'true',
+      balanceDigestEnabled: rawDigest == 'true',
+      balanceDigestCadenceDays:
+          (int.tryParse(rawCadence ?? '') ?? 7).clamp(1, 365),
+      isLoaded: true,
+    );
+  }
+
+  Future<String?> _getSettingSafe(String key) async {
+    try {
+      return await _db.getSetting(key);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -311,14 +484,15 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
     );
   }
 
-  Future<void> createGroup({
+  Future<ExpenseGroup> createGroup({
     required String name,
     required GroupCategory category,
     required String currency,
     required List<String> memberIds,
     bool simplifyDebts = true,
+    bool enableE2ee = false,
   }) async {
-    await _coordinator.createGroup(
+    final group = await _coordinator.createGroup(
       name: name,
       category: category,
       currency: currency,
@@ -327,7 +501,12 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
       simplifyDebts: simplifyDebts,
       authorDisplayName: state.currentUser?.displayName,
     );
-    await refresh();
+    if (enableE2ee) {
+      await enableGroupE2ee(group.id);
+    } else {
+      await refresh();
+    }
+    return group;
   }
 
   Future<ExpenseGroup> createDirectFriendLedger({
@@ -438,6 +617,17 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
   Future<String?> downloadReceiptImage(Expense expense) async {
     try {
       return await _coordinator.ensureReceiptDownloaded(expense);
+    } on MissingGroupEncryptionKeyException catch (e) {
+      final nextMissing = {
+        ...state.missingEncryptionKeyGroupIds,
+        e.groupId,
+      }.toList()
+        ..sort();
+      state = state.copyWith(
+        missingEncryptionKeyGroupIds: nextMissing,
+        errorMessage: e.message,
+      );
+      return null;
     } catch (e) {
       state = state.copyWith(errorMessage: e.toString());
       return null;
@@ -511,11 +701,25 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
   }
 
   Future<ExpenseGroup?> joinSharedGroup(String invitePayloadOrFolderId) async {
-    final group = await _coordinator.joinSharedGroup(
-      invitePayloadOrFolderId: invitePayloadOrFolderId,
-    );
-    await refresh();
-    return group;
+    try {
+      final group = await _coordinator.joinSharedGroup(
+        invitePayloadOrFolderId: invitePayloadOrFolderId,
+      );
+      await refresh();
+      return group;
+    } on MissingGroupEncryptionKeyException catch (e) {
+      final nextMissing = {
+        ...state.missingEncryptionKeyGroupIds,
+        e.groupId,
+      }.toList()
+        ..sort();
+      await refresh();
+      state = state.copyWith(
+        missingEncryptionKeyGroupIds: nextMissing,
+        errorMessage: e.message,
+      );
+      rethrow;
+    }
   }
 
   Future<void> syncNow() async {
@@ -523,11 +727,70 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
     try {
       final report = await _coordinator.syncAll();
       await refresh();
-      state = state.copyWith(isSyncing: false, lastSyncReport: report);
+      state = state.copyWith(
+        isSyncing: false,
+        lastSyncReport: report,
+        missingEncryptionKeyGroupIds: report.missingEncryptionKeyGroupIds,
+      );
+    } on MissingGroupEncryptionKeyException catch (e) {
+      final nextMissing = {
+        ...state.missingEncryptionKeyGroupIds,
+        e.groupId,
+      }.toList()
+        ..sort();
+      state = state.copyWith(
+        isSyncing: false,
+        missingEncryptionKeyGroupIds: nextMissing,
+        errorMessage: e.message,
+      );
     } catch (e) {
       state = state.copyWith(isSyncing: false, errorMessage: e.toString());
     }
   }
+
+  // --- E2EE Key Management (`ARCH-501`, `FEAT-P3-03`) ---
+
+  Future<GroupKeyBundle> enableGroupE2ee(String groupId) async {
+    final existingEnabled = await keyVaultService.isGroupE2eeEnabled(groupId);
+    final existingKey = await keyVaultService.getGroupKey(groupId);
+    final bundle = (existingEnabled && existingKey != null)
+        ? existingKey
+        : await keyVaultService.generateAndEnableGroupKey(groupId);
+    final nextMissing = state.missingEncryptionKeyGroupIds
+        .where((id) => id != bundle.groupId)
+        .toList();
+    await refresh(generateDue: false);
+    state = state.copyWith(missingEncryptionKeyGroupIds: nextMissing);
+    return bundle;
+  }
+
+  Future<GroupKeyBundle> importGroupEncryptionKey({
+    required String payload,
+    String? expectedGroupId,
+  }) async {
+    final bundle = await keyVaultService.importKeyUriOrRaw(
+      payload: payload,
+      expectedGroupId: expectedGroupId,
+    );
+    final nextMissing = state.missingEncryptionKeyGroupIds
+        .where((id) => id != bundle.groupId)
+        .toList();
+    await refresh(generateDue: false);
+    state = state.copyWith(
+      missingEncryptionKeyGroupIds: nextMissing,
+      clearError: true,
+    );
+    return bundle;
+  }
+
+  Future<String?> getGroupKeyShareUri(String groupId) async {
+    final bundle = await keyVaultService.getGroupKey(groupId);
+    if (bundle == null) return null;
+    return keyVaultService.buildShareUri(bundle);
+  }
+
+  Future<bool> isGroupE2eeEnabled(String groupId) =>
+      keyVaultService.isGroupE2eeEnabled(groupId);
 
   // --- Recurring Expenses (`CORE-402`, `FEAT-P2-05`) ---
 
@@ -745,12 +1008,29 @@ final groupRecurringRulesProvider =
 );
 
 final ledgerProvider = StateNotifierProvider<LedgerNotifier, LedgerState>(
-  (ref) => LedgerNotifier(
-    ref.watch(coordinatorProvider),
-    ref.watch(localDbProvider),
-    ref.watch(syncRepoProvider),
-    receiptOcrService: ref.watch(receiptOcrServiceProvider),
-    fxRateService: ref.watch(fxRateServiceProvider),
-    exportService: ref.watch(exportServiceProvider),
-  ),
+  (ref) {
+    final notifier = LedgerNotifier(
+      ref.watch(coordinatorProvider),
+      ref.watch(localDbProvider),
+      ref.watch(syncRepoProvider),
+      receiptOcrService: ref.watch(receiptOcrServiceProvider),
+      fxRateService: ref.watch(fxRateServiceProvider),
+      exportService: ref.watch(exportServiceProvider),
+      keyVaultService: ref.watch(keyVaultServiceProvider),
+      widgetBridgeService: ref.watch(widgetBridgeServiceProvider),
+      reminderService: ref.watch(reminderServiceProvider),
+      readSettings: () => ref.read(settingsProvider),
+    );
+    ref.listen<SettingsState>(settingsProvider, (prev, next) {
+      if (prev?.defaultCurrency != next.defaultCurrency ||
+          prev?.hideWidgetAmounts != next.hideWidgetAmounts ||
+          prev?.recurringRemindersEnabled != next.recurringRemindersEnabled ||
+          prev?.balanceDigestEnabled != next.balanceDigestEnabled ||
+          prev?.balanceDigestCadenceDays != next.balanceDigestCadenceDays ||
+          (prev?.isLoaded != next.isLoaded && next.isLoaded)) {
+        notifier.refreshWidgetAndReminders();
+      }
+    });
+    return notifier;
+  },
 );

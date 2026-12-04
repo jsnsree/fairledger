@@ -10,12 +10,15 @@ import '../domain/models.dart';
 import '../domain/money.dart';
 import '../state/ledger_providers.dart';
 import '../state/settings_provider.dart';
+import 'add_expense_sheet.dart';
 import 'analytics_screen.dart';
 import 'display_name_helper.dart';
 import 'drive_picker_sheet.dart';
+import 'e2ee_key_sheet.dart';
 import 'friend_detail_screen.dart';
 import 'group_detail_screen.dart';
 import 'settings_screen.dart';
+import 'settle_up_sheet.dart';
 import 'theme.dart';
 
 class HomeShell extends ConsumerStatefulWidget {
@@ -28,6 +31,7 @@ class HomeShell extends ConsumerStatefulWidget {
 class _HomeShellState extends ConsumerState<HomeShell> {
   int _tabIndex = 0;
   StreamSubscription<Uri>? _linkSub;
+  StreamSubscription<Uri?>? _widgetClickSub;
   bool _showingMigrationDialog = false;
 
   @override
@@ -39,6 +43,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   @override
   void dispose() {
     _linkSub?.cancel();
+    _widgetClickSub?.cancel();
     super.dispose();
   }
 
@@ -57,14 +62,124 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     } catch (_) {
       // Headless widget tests may run without platform deep-link plugins.
     }
+
+    try {
+      final widgetBridge = ref.read(widgetBridgeServiceProvider);
+      widgetBridge.getInitialLaunchUri().then((uri) {
+        if (uri != null) {
+          _handleIncomingUri(uri);
+        }
+      }).catchError((_) {});
+      _widgetClickSub = widgetBridge.widgetClicked.listen(
+        (uri) {
+          if (uri != null) {
+            _handleIncomingUri(uri);
+          }
+        },
+        onError: (_) {},
+      );
+    } catch (_) {
+      // Headless widget tests may run without platform widget bridge plugins.
+    }
   }
 
   void _handleIncomingUri(Uri uri) {
-    if (uri.scheme != 'fairledger' || uri.host != 'join') return;
+    if (uri.scheme != 'fairledger') return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _openJoinSheet(context, initialInviteInput: uri.toString());
+      switch (uri.host) {
+        case 'join':
+          _openJoinSheet(context, initialInviteInput: uri.toString());
+          break;
+        case 'key':
+          _openImportKeySheet(uri);
+          break;
+        case 'quick-add':
+          _openQuickAddFromDeepLink(uri);
+          break;
+        case 'settle-up':
+          _openSettleUpFromDeepLink(uri);
+          break;
+      }
     });
+  }
+
+  Future<void> _openImportKeySheet(Uri uri) async {
+    final imported = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => E2eeKeySheet(
+        mode: E2eeKeySheetMode.importKey,
+        groupId: uri.queryParameters['g'],
+        initialPayload: uri.toString(),
+      ),
+    );
+    if (imported == true &&
+        mounted &&
+        ref.read(ledgerProvider).currentUser != null) {
+      await ref.read(ledgerProvider.notifier).syncNow();
+    }
+  }
+
+  Future<ExpenseGroup?> _resolveTargetGroupForDeepLink(
+    String? requestedGroupId,
+  ) async {
+    var visible = ref.read(ledgerProvider).visibleGroups;
+    if (visible.isEmpty) {
+      try {
+        final dbGroups = await ref.read(localDbProvider).getGroups();
+        visible = dbGroups.where((g) => !g.isDirect).toList();
+      } catch (_) {}
+    }
+    if (visible.isEmpty) return null;
+
+    final targetId = requestedGroupId?.trim();
+    if (targetId != null && targetId.isNotEmpty) {
+      for (final g in visible) {
+        if (g.id == targetId) return g;
+      }
+    }
+    return visible.first;
+  }
+
+  Future<void> _openQuickAddFromDeepLink(Uri uri) async {
+    final group = await _resolveTargetGroupForDeepLink(
+      uri.queryParameters['groupId'],
+    );
+    if (!mounted) return;
+    if (group == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Create a group first to log an expense.'),
+        ),
+      );
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => AddExpenseSheet(group: group),
+    );
+  }
+
+  Future<void> _openSettleUpFromDeepLink(Uri uri) async {
+    final group = await _resolveTargetGroupForDeepLink(
+      uri.queryParameters['groupId'],
+    );
+    if (!mounted) return;
+    if (group == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Create a group first to settle up.'),
+        ),
+      );
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => SettleUpSheet(group: group),
+    );
   }
 
   Future<void> _openJoinSheet(
@@ -290,6 +405,7 @@ class _CreateGroupDialogState extends ConsumerState<_CreateGroupDialog> {
   final _membersCtrl = TextEditingController();
   late String _currency;
   GroupCategory _category = GroupCategory.trip;
+  bool _enableE2ee = false;
   String? _nameError;
   String? _membersError;
 
@@ -361,6 +477,24 @@ class _CreateGroupDialogState extends ConsumerState<_CreateGroupDialog> {
                 if (v != null) setState(() => _category = v);
               },
             ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('End-to-End Encryption (E2EE)'),
+              subtitle: const Text('Encrypt Drive sync files on-device'),
+              value: _enableE2ee,
+              onChanged: (v) => setState(() => _enableE2ee = v),
+            ),
+            if (_enableE2ee)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  'Zero-knowledge encryption: FairLedger has no servers and cannot recover lost group keys.',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                ),
+              ),
           ],
         ),
       ),
@@ -398,6 +532,7 @@ class _CreateGroupDialogState extends ConsumerState<_CreateGroupDialog> {
                   category: _category,
                   currency: _currency,
                   memberIds: uniqueMembers,
+                  enableE2ee: _enableE2ee,
                 );
             if (mounted) Navigator.of(context).pop();
           },

@@ -10,6 +10,7 @@ import '../state/ledger_providers.dart';
 import 'add_expense_sheet.dart';
 import 'analytics_screen.dart';
 import 'display_name_helper.dart';
+import 'e2ee_key_sheet.dart';
 import 'expense_detail_sheet.dart';
 import 'recurring_rules_sheet.dart';
 import 'settle_up_sheet.dart';
@@ -259,6 +260,9 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
     final isFiltered = query.isNotEmpty ||
         effectiveCategory != 'All' ||
         _datePreset != DateRangePreset.all;
+    final isE2eeEnabled = state.isGroupE2eeEnabledLocal(liveGroup.id);
+    final hasMissingKey =
+        state.missingEncryptionKeyGroupIds.contains(liveGroup.id);
 
     return Scaffold(
       appBar: AppBar(
@@ -307,9 +311,19 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.more_vert),
-            onSelected: (value) => _handleExportSelection(liveGroup, value),
-            itemBuilder: (ctx) => const [
-              PopupMenuItem<String>(
+            onSelected: (value) {
+              if (value == 'e2ee') {
+                if (isE2eeEnabled) {
+                  _openShareKeySheet(context, liveGroup);
+                } else {
+                  _confirmAndEnableE2ee(context, liveGroup);
+                }
+              } else {
+                _handleExportSelection(liveGroup, value);
+              }
+            },
+            itemBuilder: (ctx) => [
+              const PopupMenuItem<String>(
                 value: 'csv',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -317,12 +331,26 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
                   title: Text('Export Group CSV'),
                 ),
               ),
-              PopupMenuItem<String>(
+              const PopupMenuItem<String>(
                 value: 'pdf',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.picture_as_pdf_outlined),
                   title: Text('Export Group PDF'),
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'e2ee',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    isE2eeEnabled
+                        ? Icons.qr_code_2
+                        : Icons.enhanced_encryption_outlined,
+                  ),
+                  title: Text(
+                    isE2eeEnabled ? 'Show Key QR' : 'Enable E2EE',
+                  ),
                 ),
               ),
             ],
@@ -343,23 +371,92 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 88),
         children: [
-          if (groupRecurringRules.isNotEmpty) ...[
-            Align(
-              alignment: Alignment.centerLeft,
-              child: ActionChip(
-                avatar: const Icon(Icons.repeat, size: 18),
-                label: Text('Recurring (${groupRecurringRules.length})'),
-                onPressed: () {
-                  showModalBottomSheet<void>(
-                    context: context,
-                    isScrollControlled: true,
-                    builder: (_) => RecurringRulesSheet(group: liveGroup),
-                  );
-                },
+          if (hasMissingKey) ...[
+            Card(
+              color: Theme.of(context).colorScheme.errorContainer,
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.key_off_outlined,
+                          color: Theme.of(context).colorScheme.onErrorContainer,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Group Encryption Key Required',
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleSmall
+                                ?.copyWith(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onErrorContainer,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'This group uses end-to-end encryption. Enter or scan the group key from another member to decrypt synced data.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onErrorContainer,
+                          ),
+                    ),
+                    const SizedBox(height: 10),
+                    FilledButton.icon(
+                      onPressed: () => _openImportKeySheet(context, liveGroup),
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: const Text('Enter or Scan Group Encryption Key'),
+                    ),
+                  ],
+                ),
               ),
             ),
             const SizedBox(height: 10),
           ],
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (isE2eeEnabled)
+                ActionChip(
+                  avatar: const Icon(Icons.verified_user_outlined, size: 18),
+                  label: const Text('E2EE Active'),
+                  onPressed: () => _openShareKeySheet(context, liveGroup),
+                )
+              else
+                ActionChip(
+                  avatar: const Icon(
+                    Icons.enhanced_encryption_outlined,
+                    size: 18,
+                  ),
+                  label: const Text('Enable E2EE'),
+                  onPressed: () => _confirmAndEnableE2ee(context, liveGroup),
+                ),
+              if (groupRecurringRules.isNotEmpty)
+                ActionChip(
+                  avatar: const Icon(Icons.repeat, size: 18),
+                  label: Text('Recurring (${groupRecurringRules.length})'),
+                  onPressed: () {
+                    showModalBottomSheet<void>(
+                      context: context,
+                      isScrollControlled: true,
+                      builder: (_) => RecurringRulesSheet(group: liveGroup),
+                    );
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -694,6 +791,80 @@ class _GroupDetailScreenState extends ConsumerState<GroupDetailScreen> {
         hostMessenger: ScaffoldMessenger.of(context),
       ),
     );
+  }
+
+  Future<void> _openShareKeySheet(
+    BuildContext sheetContext,
+    ExpenseGroup liveGroup,
+  ) async {
+    final uri = await ref
+        .read(ledgerProvider.notifier)
+        .getGroupKeyShareUri(liveGroup.id);
+    if (!mounted) return;
+    if (uri == null || uri.isEmpty) {
+      await _openImportKeySheet(context, liveGroup);
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => E2eeKeySheet(
+        mode: E2eeKeySheetMode.showShareQr,
+        groupId: liveGroup.id,
+        groupName: liveGroup.name,
+        shareUri: uri,
+      ),
+    );
+  }
+
+  Future<void> _openImportKeySheet(
+    BuildContext sheetContext,
+    ExpenseGroup liveGroup,
+  ) async {
+    final imported = await showModalBottomSheet<bool>(
+      context: sheetContext,
+      isScrollControlled: true,
+      builder: (_) => E2eeKeySheet(
+        mode: E2eeKeySheetMode.importKey,
+        groupId: liveGroup.id,
+        groupName: liveGroup.name,
+      ),
+    );
+    if (imported == true &&
+        mounted &&
+        ref.read(ledgerProvider).currentUser != null) {
+      await ref.read(ledgerProvider.notifier).syncNow();
+    }
+  }
+
+  Future<void> _confirmAndEnableE2ee(
+    BuildContext dialogContext,
+    ExpenseGroup liveGroup,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: dialogContext,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Enable End-to-End Encryption?'),
+        content: const Text(
+          'Zero-knowledge encryption: FairLedger has no servers and cannot recover lost group keys.\n\n'
+          'Encrypted on your device before Drive upload. Share the QR key directly with group members.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Enable E2EE'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await ref.read(ledgerProvider.notifier).enableGroupE2ee(liveGroup.id);
+    if (!mounted) return;
+    await _openShareKeySheet(context, liveGroup);
   }
 
   Future<void> _handleExportSelection(
