@@ -240,7 +240,7 @@ class BackgroundSyncManager {
         }
       }
 
-      final pending = await localDb.getPendingOutboxCount();
+      final pending = (await localDb.getPendingOutbox()).length;
       if (pending <= 0) {
         return const BackgroundSyncResult(
           status: BackgroundSyncStatus.skippedNoPendingOutbox,

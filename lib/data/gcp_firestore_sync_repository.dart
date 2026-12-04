@@ -925,7 +925,6 @@ class GcpFirestoreSyncRepository implements SyncRepository {
       'isDirect': group.isDirect,
       'simplifyDebts': group.simplifyDebts,
       'driveFolderId': group.id,
-      'isDeleted': group.isDeleted,
     };
 
     if (existing == null ||
@@ -1325,8 +1324,9 @@ class GcpFirestoreSyncRepository implements SyncRepository {
     required String receiptId,
     required Uint8List jpegBytes,
   }) async {
-    if (config.useDriveForReceipts && _receiptFallback != null) {
-      return _receiptFallback!.uploadReceipt(
+    final fallback = _receiptFallback;
+    if (config.useDriveForReceipts && fallback != null) {
+      return fallback.uploadReceipt(
         remoteContainerId: remoteContainerId,
         receiptId: receiptId,
         jpegBytes: jpegBytes,
@@ -1362,8 +1362,9 @@ class GcpFirestoreSyncRepository implements SyncRepository {
     required String remoteFileId,
   }) async {
     if (!remoteFileId.startsWith('firestore:')) {
-      if (_receiptFallback != null) {
-        return _receiptFallback!.downloadReceipt(remoteFileId: remoteFileId);
+      final fallback = _receiptFallback;
+      if (fallback != null) {
+        return fallback.downloadReceipt(remoteFileId: remoteFileId);
       }
       throw StateError(
         'Cannot download non-Firestore receipt $remoteFileId without Drive fallback.',
@@ -1421,8 +1422,6 @@ class GcpFirestoreSyncRepository implements SyncRepository {
       isDirect: (fields['isDirect'] as bool?) ?? false,
       simplifyDebts: (fields['simplifyDebts'] as bool?) ?? true,
       driveFolderId: (fields['driveFolderId'] as String?) ?? doc.id,
-      snapshotFileId: fields['snapshotFileId'] as String?,
-      isDeleted: (fields['isDeleted'] as bool?) ?? false,
     );
   }
 }

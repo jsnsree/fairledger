@@ -2,6 +2,7 @@ import 'package:fairledger/data/background_sync_worker.dart';
 import 'package:fairledger/data/gcp_firestore_sync_repository.dart';
 import 'package:fairledger/data/key_vault_service.dart';
 import 'package:fairledger/data/local_database.dart';
+import 'package:fairledger/data/recurring_expense_engine.dart';
 import 'package:fairledger/data/reminder_service.dart';
 import 'package:fairledger/data/widget_bridge_service.dart';
 import 'package:fairledger/domain/models.dart';
@@ -86,13 +87,10 @@ class _MemSettingsDb extends LocalDatabase {
       const [];
 
   @override
-  Future<({int groupCount, int expenseCount, int settlementCount, int outboxCount})>
-      countLocalMeRecords({DatabaseExecutor? executor}) async => (
-            groupCount: 0,
-            expenseCount: 0,
-            settlementCount: 0,
-            outboxCount: 0,
-          );
+  Future<LocalMeRecordCounts> countLocalMeRecords({
+    DatabaseExecutor? executor,
+  }) async =>
+      const LocalMeRecordCounts();
 
   @override
   Future<List<GroupKeyMetadata>> getAllGroupKeyMetadata({
@@ -292,25 +290,33 @@ void main() {
         await tester.pumpAndSettle();
 
         // 1. Invalid empty submit fails gracefully with inline error.
-        await tester.tap(find.text('Save & Activate BYO-GCP'));
+        final saveBtn = find.text('Save & Activate BYO-GCP');
+        await tester.ensureVisible(saveBtn);
+        await tester.tap(saveBtn);
         await tester.pump();
         expect(find.textContaining('GCP Project ID is required'), findsOneWidget);
 
         // 2. Paste config JSON -> Parse -> populate fields.
+        await tester.ensureVisible(find.byType(TextField).first);
         await tester.enterText(
           find.byType(TextField).first,
           '{"projectId":"my-byo-project","apiKey":"AIzaSyByoUiTestKey123"}',
         );
-        await tester.tap(find.text('Parse JSON'));
+        final parseBtn = find.text('Parse JSON');
+        await tester.ensureVisible(parseBtn);
+        await tester.tap(parseBtn);
         await tester.pump();
 
         // 3. Test Connection succeeds cleanly via InMemoryFirestoreTransport.
-        await tester.tap(find.text('Test Connection'));
+        final testBtn = find.text('Test Connection');
+        await tester.ensureVisible(testBtn);
+        await tester.tap(testBtn);
         await tester.pumpAndSettle();
         expect(find.textContaining('Connected to Firestore project'), findsOneWidget);
 
         // 4. Save & Activate persists BYO-GCP config in SettingsNotifier.
-        await tester.tap(find.text('Save & Activate BYO-GCP'));
+        await tester.ensureVisible(saveBtn);
+        await tester.tap(saveBtn);
         await tester.pumpAndSettle();
         expect(
           container.read(settingsProvider).syncBackendType,
@@ -322,7 +328,9 @@ void main() {
         );
 
         // 5. One-tap Revert to Google Drive works cleanly.
-        await tester.tap(find.text('Revert to Google Drive'));
+        final revertBtn = find.text('Revert to Google Drive');
+        await tester.ensureVisible(revertBtn);
+        await tester.tap(revertBtn);
         await tester.pumpAndSettle();
         expect(
           container.read(settingsProvider).syncBackendType,
