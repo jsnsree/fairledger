@@ -5071,10 +5071,11 @@ VISA ****4321 \$18.40
             Uri.parse('fairledger://quick-add?groupId=${group.id}'),
           );
           await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
           await tester.pumpAndSettle();
 
           expect(find.byType(AddExpenseSheet), findsOneWidget);
-          expect(find.text('Add Expense'), findsOneWidget);
+          expect(find.text('Add Expense — Quick Dinner'), findsOneWidget);
         },
       );
     },

@@ -102,6 +102,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
           break;
       }
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   Future<void> _openImportKeySheet(Uri uri) async {

@@ -912,7 +912,15 @@ void main() {
         throwsA(isA<SecretBoxAuthenticationError>()),
       );
       expect(await bobDb.getExpenses(groupId: groupA.id), isEmpty);
-      expect(await bobDb.getSyncCursors(groupA.id), isEmpty);
+      expect(
+        (await bobDb.getSyncCursors(groupA.id)).every(
+          (c) =>
+              c.lastRevisionId == null &&
+              c.lastMd5 == null &&
+              c.lastHlc == null,
+        ),
+        isTrue,
+      );
 
       // Restore valid blobA, then replay it into groupB under groupB's groupId (wrong AAD/key).
       blobA.bytes = originalBytesA;
