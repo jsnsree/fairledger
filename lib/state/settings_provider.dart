@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../data/gcp_firestore_sync_repository.dart';
 import '../data/local_database.dart';
 import '../data/reminder_service.dart';
 import '../domain/models.dart';

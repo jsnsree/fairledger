@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/export_service.dart';
-import '../data/gcp_firestore_sync_repository.dart';
 import '../domain/money.dart';
 import '../l10n/l10n_ext.dart';
 import '../state/ledger_providers.dart';
@@ -344,6 +343,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
+                    isExpanded: true,
                     value: selectedCurrency,
                     decoration: const InputDecoration(
                       labelText: 'Default Currency',
@@ -353,7 +353,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         .map(
                           (spec) => DropdownMenuItem(
                             value: spec.code,
-                            child: Text('${spec.code} (${spec.symbol})'),
+                            child: Text(
+                              '${spec.code} (${spec.symbol})',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         )
                         .toList(),
@@ -412,6 +415,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                   const SizedBox(height: 8),
                   DropdownButtonFormField<String?>(
+                    isExpanded: true,
                     value: settings.localeCode,
                     decoration: InputDecoration(
                       labelText: l10n.languageTitle,
@@ -420,15 +424,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     items: [
                       DropdownMenuItem<String?>(
                         value: null,
-                        child: Text(l10n.languageSystem),
+                        child: Text(
+                          l10n.languageSystem,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                       DropdownMenuItem<String?>(
                         value: 'en',
-                        child: Text(l10n.languageEnglish),
+                        child: Text(
+                          l10n.languageEnglish,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                       DropdownMenuItem<String?>(
                         value: 'ar',
-                        child: Text(l10n.languageArabic),
+                        child: Text(
+                          l10n.languageArabic,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                     ],
                     onChanged: (value) {

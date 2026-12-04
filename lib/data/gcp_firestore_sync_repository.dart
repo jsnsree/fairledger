@@ -772,14 +772,19 @@ class GcpFirestoreSyncRepository implements SyncRepository {
       return _cachedFirebaseIdToken;
     }
 
-    final account =
-        _googleSignIn.currentUser ?? await _googleSignIn.signInSilently();
     String? googleIdToken;
-    if (account != null) {
-      final auth = await account.authentication;
+    final current = _googleSignIn.currentUser;
+    if (current != null) {
+      final auth = await current.authentication;
       googleIdToken = auth.idToken;
     } else if (_signedInUser != null) {
       googleIdToken = _signedInUser!.id;
+    } else {
+      final silent = await _googleSignIn.signInSilently();
+      if (silent != null) {
+        final auth = await silent.authentication;
+        googleIdToken = auth.idToken;
+      }
     }
 
     if (googleIdToken == null || googleIdToken.isEmpty) {

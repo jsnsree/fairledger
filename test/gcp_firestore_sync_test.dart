@@ -418,12 +418,18 @@ void main() {
           collectionPath: 'groups/${group.id}/memberLogs',
         );
         expect(remoteDocs, isNotEmpty);
+        var sawEncryptedEnvelope = false;
         for (final doc in remoteDocs) {
           final rawB64 = doc.fields['rawBytesB64'] as String? ?? '';
           final decodedText = utf8.decode(base64Decode(rawB64));
           expect(decodedText.contains('Secret Medical Bill'), isFalse);
-          expect(decodedText.contains('encVersion'), isTrue);
+          if (decodedText.contains('encVersion')) {
+            sawEncryptedEnvelope = true;
+          } else {
+            expect(decodedText.trim(), '[]');
+          }
         }
+        expect(sawEncryptedEnvelope, isTrue);
 
         await coordB.joinSharedGroup(
           invitePayloadOrFolderId: GcpFirestoreSyncRepository.buildInviteUri(

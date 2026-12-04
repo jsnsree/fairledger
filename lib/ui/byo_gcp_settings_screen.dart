@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../data/gcp_firestore_sync_repository.dart';
 import '../l10n/l10n_ext.dart';
 import '../state/ledger_providers.dart';
 import '../state/settings_provider.dart';

@@ -11,7 +11,6 @@ import '../domain/money.dart';
 import '../state/ledger_providers.dart';
 import '../state/settings_provider.dart';
 import 'add_expense_sheet.dart';
-import '../data/gcp_firestore_sync_repository.dart';
 import '../l10n/l10n_ext.dart';
 import 'byo_gcp_settings_screen.dart';
 import 'analytics_screen.dart';

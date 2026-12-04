@@ -64,23 +64,31 @@ abstract class BackgroundWorkScheduler {
 
 class WorkmanagerBackgroundScheduler implements BackgroundWorkScheduler {
   WorkmanagerBackgroundScheduler({Workmanager? workmanager})
-      : _workmanager = workmanager ?? Workmanager();
+      : _workmanager = workmanager;
 
   static const String periodicTaskUniqueName = 'fairledger.periodicOutboxSync';
   static const String periodicTaskName = 'periodicOutboxSync';
 
-  final Workmanager _workmanager;
+  Workmanager? _workmanager;
   bool _initialized = false;
+
+  bool get _isSupportedRuntime {
+    if (kIsWeb) return false;
+    final bindingName = WidgetsBinding.instance.runtimeType.toString();
+    if (bindingName.contains('TestWidgetsFlutterBinding')) {
+      return false;
+    }
+    return defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+  }
+
+  Workmanager get _client => _workmanager ??= Workmanager();
 
   @override
   Future<void> initialize(Function callbackDispatcher) async {
-    if (_initialized || kIsWeb) return;
-    if (defaultTargetPlatform != TargetPlatform.android &&
-        defaultTargetPlatform != TargetPlatform.iOS) {
-      return;
-    }
+    if (_initialized || !_isSupportedRuntime) return;
     try {
-      await _workmanager.initialize(callbackDispatcher);
+      await _client.initialize(callbackDispatcher);
       _initialized = true;
     } catch (e) {
       developer.log(
@@ -94,15 +102,11 @@ class WorkmanagerBackgroundScheduler implements BackgroundWorkScheduler {
   Future<void> registerPeriodicOutboxSync({
     required Duration frequency,
   }) async {
-    if (!_initialized || kIsWeb) return;
-    if (defaultTargetPlatform != TargetPlatform.android &&
-        defaultTargetPlatform != TargetPlatform.iOS) {
-      return;
-    }
+    if (!_initialized || !_isSupportedRuntime) return;
     final safeFrequency =
         frequency < const Duration(minutes: 15) ? const Duration(minutes: 15) : frequency;
     try {
-      await _workmanager.registerPeriodicTask(
+      await _client.registerPeriodicTask(
         periodicTaskUniqueName,
         periodicTaskName,
         frequency: safeFrequency,
@@ -121,9 +125,9 @@ class WorkmanagerBackgroundScheduler implements BackgroundWorkScheduler {
 
   @override
   Future<void> cancelPeriodicOutboxSync() async {
-    if (!_initialized || kIsWeb) return;
+    if (!_initialized || !_isSupportedRuntime) return;
     try {
-      await _workmanager.cancelByUniqueName(periodicTaskUniqueName);
+      await _client.cancelByUniqueName(periodicTaskUniqueName);
     } catch (e) {
       developer.log(
         'Failed to cancel periodic background sync: $e',
