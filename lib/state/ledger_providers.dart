@@ -1062,10 +1062,11 @@ class LedgerNotifier extends StateNotifier<LedgerState> {
     ByoGcpConfig config,
   ) async {
     try {
+      final activeUser = state.currentUser ?? await _sync.currentUser();
       final repo = GcpFirestoreSyncRepository(
         config: config,
         transport: _firestoreTransport ?? HttpFirestoreTransport(),
-        testSignedInUser: state.currentUser,
+        testSignedInUser: activeUser,
       );
       return await repo.verifyConnection();
     } on ByoGcpConfigException catch (e) {

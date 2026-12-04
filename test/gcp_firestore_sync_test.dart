@@ -431,12 +431,16 @@ void main() {
         }
         expect(sawEncryptedEnvelope, isTrue);
 
-        await coordB.joinSharedGroup(
-          invitePayloadOrFolderId: GcpFirestoreSyncRepository.buildInviteUri(
-            projectId: config.projectId,
-            groupId: group.id,
-            groupName: group.name,
+        // Joining before key import fails closed with MissingGroupEncryptionKeyException.
+        await expectLater(
+          () => coordB.joinSharedGroup(
+            invitePayloadOrFolderId: GcpFirestoreSyncRepository.buildInviteUri(
+              projectId: config.projectId,
+              groupId: group.id,
+              groupName: group.name,
+            ),
           ),
+          throwsA(isA<MissingGroupEncryptionKeyException>()),
         );
         await vaultB.importKeyUriOrRaw(
           payload: vaultA.buildShareUri(keyBundle),

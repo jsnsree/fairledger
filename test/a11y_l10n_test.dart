@@ -219,44 +219,46 @@ void main() {
         final transport = InMemoryFirestoreTransport();
 
         final semanticsHandle = tester.ensureSemantics();
-        addTearDown(semanticsHandle.dispose);
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: buildOverrides(db, transport),
+              child: const FairLedgerApp(),
+            ),
+          );
+          await tester.pumpAndSettle();
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: buildOverrides(db, transport),
-            child: const FairLedgerApp(),
-          ),
-        );
-        await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          final homeContext = tester.element(find.byType(HomeShell));
+          expect(Directionality.of(homeContext), TextDirection.rtl);
+          expect(MediaQuery.textScalerOf(homeContext).scale(10), 20.0);
 
-        expect(tester.takeException(), isNull);
-        final homeContext = tester.element(find.byType(HomeShell));
-        expect(Directionality.of(homeContext), TextDirection.rtl);
-        expect(MediaQuery.textScalerOf(homeContext).scale(10), 20.0);
+          // Localized Arabic navigation labels rendered cleanly at 200% font scale.
+          expect(find.text('المجموعات'), findsOneWidget);
+          expect(find.text('الأصدقاء'), findsOneWidget);
+          expect(find.text('النشاط'), findsOneWidget);
 
-        // Localized Arabic navigation labels rendered cleanly at 200% font scale.
-        expect(find.text('المجموعات'), findsOneWidget);
-        expect(find.text('الأصدقاء'), findsOneWidget);
-        expect(find.text('النشاط'), findsOneWidget);
+          // Verify explicit Semantics + >=48x48dp hit target on app bar actions.
+          final iconButtons = find.descendant(
+            of: find.byType(AppBar),
+            matching: find.byType(IconButton),
+          );
+          expect(iconButtons, findsNWidgets(3));
+          for (final element in iconButtons.evaluate()) {
+            final size = element.size!;
+            expect(size.width, greaterThanOrEqualTo(48.0));
+            expect(size.height, greaterThanOrEqualTo(48.0));
+          }
 
-        // Verify explicit Semantics + >=48x48dp hit target on app bar actions.
-        final iconButtons = find.descendant(
-          of: find.byType(AppBar),
-          matching: find.byType(IconButton),
-        );
-        expect(iconButtons, findsNWidgets(3));
-        for (final element in iconButtons.evaluate()) {
-          final size = element.size!;
-          expect(size.width, greaterThanOrEqualTo(48.0));
-          expect(size.height, greaterThanOrEqualTo(48.0));
+          // Open Settings screen in RTL Arabic at 200% text scale and ensure zero overflow.
+          await tester.tap(find.byIcon(Icons.settings_outlined));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          expect(find.byType(SettingsScreen), findsOneWidget);
+          expect(find.text('الإعدادات'), findsOneWidget);
+        } finally {
+          semanticsHandle.dispose();
         }
-
-        // Open Settings screen in RTL Arabic at 200% text scale and ensure zero overflow.
-        await tester.tap(find.byIcon(Icons.settings_outlined));
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-        expect(find.byType(SettingsScreen), findsOneWidget);
-        expect(find.text('الإعدادات'), findsOneWidget);
       },
     );
 
