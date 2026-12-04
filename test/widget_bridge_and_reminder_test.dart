@@ -749,7 +749,7 @@ void main() {
         updatedBy: bobId,
         hlcTimestamp: '0001733097600000-0002-bob@example.com',
       );
-      final dueRule = RecurringRule(
+      const dueRule = RecurringRule(
         id: 'rule-cancel',
         groupId: 'g-cancel',
         ownerUserId: aliceId,

@@ -340,8 +340,12 @@ class ReminderService {
     );
 
     if (!recurringEnabled && !balanceDigestEnabled) {
-      await _cancelSafe(recurringNotificationId);
-      await _cancelSafe(balanceDigestNotificationId);
+      if (existingRecurring?.enabled == true) {
+        await _cancelSafe(recurringNotificationId);
+      }
+      if (existingDigest?.enabled == true) {
+        await _cancelSafe(balanceDigestNotificationId);
+      }
       return ReminderSyncStatus(
         permissionGranted: true,
         recurringEnabled: false,

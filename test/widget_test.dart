@@ -1002,7 +1002,14 @@ void main() {
     displayName: 'Charlie',
   );
 
-  Future<({LocalDatabase localDb, _FakeWidgetSyncRepository sync})>
+  Future<
+      ({
+        LocalDatabase localDb,
+        _FakeWidgetSyncRepository sync,
+        InMemorySecureSecretStore secretStore,
+        InMemoryWidgetStorageAdapter widgetAdapter,
+        InMemoryLocalNotificationAdapter notificationAdapter,
+      })>
       createHarness(
     WidgetTester tester, {
     AppUser? currentUser = alice,
@@ -1016,7 +1023,17 @@ void main() {
       await seed(localDb);
     }
     final sync = _FakeWidgetSyncRepository(user: currentUser);
-    return (localDb: localDb, sync: sync);
+    final secretStore = InMemorySecureSecretStore();
+    final widgetAdapter = InMemoryWidgetStorageAdapter();
+    addTearDown(widgetAdapter.dispose);
+    final notificationAdapter = InMemoryLocalNotificationAdapter();
+    return (
+      localDb: localDb,
+      sync: sync,
+      secretStore: secretStore,
+      widgetAdapter: widgetAdapter,
+      notificationAdapter: notificationAdapter,
+    );
   }
 
   void setLargeViewport(WidgetTester tester) {
@@ -1205,6 +1222,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
             ],
             child: MaterialApp(
               theme: FairLedgerTheme.light(),
@@ -1367,6 +1394,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
             ],
             child: MaterialApp(
               theme: FairLedgerTheme.light(),
@@ -1459,6 +1496,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
             ],
             child: MaterialApp(
               theme: FairLedgerTheme.light(),
@@ -1637,6 +1684,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
             ],
             child: MaterialApp(
               theme: FairLedgerTheme.light(),
@@ -1741,6 +1798,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
             ],
             child: MaterialApp(
               theme: FairLedgerTheme.light(),
@@ -1927,6 +1994,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
             ],
             child: MaterialApp(
               theme: FairLedgerTheme.light(),
@@ -2113,6 +2190,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
             ],
             child: MaterialApp(
               theme: FairLedgerTheme.light(),
@@ -2337,6 +2424,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
             ],
             child: MaterialApp(
               theme: FairLedgerTheme.light(),
@@ -2458,6 +2555,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
             ],
             child: const FairLedgerApp(),
           ),
@@ -2667,6 +2774,16 @@ void main() {
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
               fxRateServiceProvider.overrideWithValue(fxService),
             ],
             child: MaterialApp(
@@ -2827,6 +2944,16 @@ VISA ****4321 \$18.40
             overrides: [
               localDbProvider.overrideWithValue(harness.localDb),
               syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
               receiptServiceProvider.overrideWithValue(receiptService),
               receiptOcrServiceProvider.overrideWithValue(ocrService),
             ],
@@ -3075,6 +3202,16 @@ VISA ****4321 \$18.40
               overrides: [
                 localDbProvider.overrideWithValue(harness.localDb),
                 syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
               ],
               child: MaterialApp(
                 theme: FairLedgerTheme.light(),
@@ -3249,6 +3386,16 @@ VISA ****4321 \$18.40
               overrides: [
                 localDbProvider.overrideWithValue(harness.localDb),
                 syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
               ],
               child: MaterialApp(
                 theme: FairLedgerTheme.light(),
@@ -3671,6 +3818,16 @@ VISA ****4321 \$18.40
               overrides: [
                 localDbProvider.overrideWithValue(harness.localDb),
                 syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
               ],
               child: ValueListenableBuilder<ThemeMode>(
                 valueListenable: themeModeNotifier,
@@ -3863,6 +4020,16 @@ VISA ****4321 \$18.40
               overrides: [
                 localDbProvider.overrideWithValue(harness.localDb),
                 syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
                 exportServiceProvider.overrideWithValue(exportService),
               ],
               child: MaterialApp(
@@ -4059,6 +4226,16 @@ VISA ****4321 \$18.40
               overrides: [
                 localDbProvider.overrideWithValue(harness.localDb),
                 syncRepoProvider.overrideWithValue(harness.sync),
+              secureSecretStoreProvider.overrideWithValue(harness.secretStore),
+              widgetBridgeServiceProvider.overrideWithValue(
+                WidgetBridgeService(adapter: harness.widgetAdapter),
+              ),
+              reminderServiceProvider.overrideWithValue(
+                ReminderService(
+                  localDb: harness.localDb,
+                  adapter: harness.notificationAdapter,
+                ),
+              ),
                 exportServiceProvider.overrideWithValue(exportService),
               ],
               child: MaterialApp(
