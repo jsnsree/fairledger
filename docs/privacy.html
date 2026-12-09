@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FairLedger Privacy Policy</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #475569;
+      --primary: #3f51b5;
+      --border: #e2e8f0;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --surface: #1e293b;
+        --text: #f8fafc;
+        --muted: #cbd5e1;
+        --primary: #8c9eff;
+        --border: #334155;
+      }
+    }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 40px 20px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px;
+    }
+    h1 { margin-top: 0; color: var(--primary); }
+    h2 { margin-top: 24px; font-size: 1.15rem; }
+    a { color: var(--primary); }
+    .meta { color: var(--muted); font-size: 0.92rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <h1>FairLedger Privacy Policy</h1>
+      <p class="meta"><strong>Effective Date:</strong> December 2026 &nbsp;|&nbsp; <strong>Package ID:</strong> dev.fairledger.fairledger</p>
+
+      <h2>1. Zero Developer-Operated Servers</h2>
+      <p>
+        FairLedger operates without developer-hosted application servers, behavioral telemetry,
+        advertising SDKs, or third-party tracking. Your financial records are stored locally on
+        your device in SQLite.
+      </p>
+
+      <h2>2. Google Drive Access (<code>drive.file</code> Scope Only)</h2>
+      <p>
+        When you choose to sign in with Google, FairLedger requests only <code>email</code>,
+        <code>profile</code>, and <code>https://www.googleapis.com/auth/drive.file</code>.
+        FairLedger can read and write only the shared group folders, sync operation logs, and
+        receipt photos that FairLedger created or that you explicitly selected with Google Picker.
+        FairLedger cannot access your unrelated Google Drive files.
+      </p>
+
+      <h2>3. Optional End-to-End Group Encryption (E2EE)</h2>
+      <p>
+        For groups with E2EE enabled, group logs and receipts are encrypted on your device using
+        AES-256-GCM before upload. Keys are stored only inside platform secure storage
+        (Android Keystore / iOS Keychain) and exchanged directly between members out-of-band via
+        QR code or secret link.
+      </p>
+
+      <h2>4. Optional BYO-GCP / Firestore Backend</h2>
+      <p>
+        If you enable Advanced BYO-GCP mode, sync traffic goes solely to the Google Cloud /
+        Firebase project that you configure and control under your own Firestore Security Rules.
+      </p>
+
+      <h2>5. On-Device Receipt OCR &amp; Camera</h2>
+      <p>
+        Camera access is used only when you choose to capture receipt photos or scan E2EE key QR
+        codes. Receipt text recognition runs locally on your device using Google ML Kit; images
+        are compressed on-device and stored only in your own Drive or BYO-GCP group container.
+      </p>
+
+      <h2>6. Data Portability &amp; Deletion</h2>
+      <p>
+        You can export your complete ledger anytime via CSV, PDF, or lossless JSON backup,
+        disconnect Google Sign-In, delete FairLedger group folders from your Google Drive, or
+        uninstall the app to remove local data.
+      </p>
+
+      <p><a href="./index.html">&larr; Back to FairLedger</a></p>
+    </div>
+  </main>
+</body>
+</html>

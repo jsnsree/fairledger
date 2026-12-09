@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FairLedger — 100% Free, Offline-First Expense Splitting</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #475569;
+      --primary: #3f51b5;
+      --accent: #0e6f45;
+      --border: #e2e8f0;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --surface: #1e293b;
+        --text: #f8fafc;
+        --muted: #cbd5e1;
+        --primary: #8c9eff;
+        --accent: #6ce3ae;
+        --border: #334155;
+      }
+    }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 40px 20px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px;
+      margin-bottom: 20px;
+    }
+    h1 { margin-top: 0; color: var(--primary); }
+    h2 { margin-top: 0; }
+    .badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 0.875rem;
+      font-weight: 600;
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      margin-bottom: 12px;
+    }
+    a { color: var(--primary); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <div class="badge">100% Free Forever • Zero Daily Limits • Zero Central Servers</div>
+      <h1>FairLedger</h1>
+      <p>
+        FairLedger is a clean-room, offline-first shared expense splitter where your groups,
+        balances, receipts, and settlement history stay on your device in SQLite and sync
+        directly to <strong>your own Google Drive</strong> using least-privilege
+        <code>drive.file</code> access (or optionally your own BYO-GCP Firestore project).
+      </p>
+      <p>
+        <a href="./privacy.html">Read the FairLedger Privacy Policy</a>
+      </p>
+    </div>
+    <div class="card">
+      <h2>Core Capabilities</h2>
+      <ul>
+        <li>Unlimited groups, 1-on-1 friend ledgers, and offline expense logging</li>
+        <li>5 split modes: Equal, Exact, Percentage, Shares, Adjustments + Itemized receipt splitting</li>
+        <li>Multi-currency FX snapshots, on-device ML Kit receipt OCR, recurring bills &amp; analytics</li>
+        <li>Optional AES-256-GCM end-to-end group encryption with out-of-band QR key exchange</li>
+        <li>Lossless JSON backup/restore, formula-safe CSV, PDF reports, UPI links &amp; Arabic RTL support</li>
+      </ul>
+    </div>
+  </main>
+</body>
+</html>
