@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:home_widget/home_widget.dart';
 
@@ -22,21 +23,42 @@ abstract interface class WidgetStorageAdapter {
 }
 
 class _HomeWidgetStorageAdapter implements WidgetStorageAdapter {
-  const _HomeWidgetStorageAdapter();
+  _HomeWidgetStorageAdapter();
+
+  static const String iosAppGroupId = 'group.dev.fairledger.fairledger';
+  bool _iosGroupConfigured = false;
+
+  Future<void> _ensureIosAppGroup() async {
+    if (_iosGroupConfigured ||
+        kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.iOS) {
+      return;
+    }
+    _iosGroupConfigured = true;
+    try {
+      await HomeWidget.setAppGroupId(iosAppGroupId);
+    } catch (_) {
+      // Non-fatal if App Group entitlement is not yet enabled on iOS runner.
+    }
+  }
 
   @override
-  Future<void> saveWidgetData<T>(String id, T? data) =>
-      HomeWidget.saveWidgetData<T>(id, data);
+  Future<void> saveWidgetData<T>(String id, T? data) async {
+    await _ensureIosAppGroup();
+    await HomeWidget.saveWidgetData<T>(id, data);
+  }
 
   @override
   Future<void> updateWidget({
     String? androidName,
     String? iOSName,
-  }) =>
-      HomeWidget.updateWidget(
-        androidName: androidName,
-        iOSName: iOSName,
-      );
+  }) async {
+    await _ensureIosAppGroup();
+    await HomeWidget.updateWidget(
+      androidName: androidName,
+      iOSName: iOSName,
+    );
+  }
 
   @override
   Future<Uri?> initiallyLaunchedFromHomeWidget() =>
@@ -142,7 +164,7 @@ class WidgetSummaryPayload {
 /// home screen widgets (`FEAT-P3-01`, `CORE-502`).
 class WidgetBridgeService {
   WidgetBridgeService({WidgetStorageAdapter? adapter})
-      : _adapter = adapter ?? const _HomeWidgetStorageAdapter();
+      : _adapter = adapter ?? _HomeWidgetStorageAdapter();
 
   static const String summaryTextKey = 'fl_summary_text';
   static const String netMinorKey = 'fl_net_minor';

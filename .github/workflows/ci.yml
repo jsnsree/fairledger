@@ -71,8 +71,11 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Generate localizations
-        run: flutter gen-l10n
+      - name: Generate localizations, icons, and splash screens
+        run: |
+          flutter gen-l10n
+          dart run flutter_launcher_icons -f flutter_launcher_icons.yaml
+          dart run flutter_native_splash:create --path=flutter_native_splash.yaml
 
       - name: Build Android debug APK
         run: flutter build apk --debug
@@ -113,8 +116,11 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Generate localizations
-        run: flutter gen-l10n
+      - name: Generate localizations, icons, and splash screens
+        run: |
+          flutter gen-l10n
+          dart run flutter_launcher_icons -f flutter_launcher_icons.yaml
+          dart run flutter_native_splash:create --path=flutter_native_splash.yaml
 
       - name: Build Android release AAB
         run: flutter build appbundle --release
@@ -124,3 +130,31 @@ jobs:
         with:
           name: fairledger-release-aab
           path: build/app/outputs/bundle/release/app-release.aab
+
+  build_ios_smoke:
+    name: iOS Release Smoke Build (no-codesign)
+    runs-on: macos-latest
+    needs: analyze_and_test
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Generate localizations, icons, and splash screens
+        run: |
+          flutter gen-l10n
+          dart run flutter_launcher_icons -f flutter_launcher_icons.yaml
+          dart run flutter_native_splash:create --path=flutter_native_splash.yaml
+
+      - name: Build iOS release (unsigned smoke build)
+        run: flutter build ios --release --no-codesign

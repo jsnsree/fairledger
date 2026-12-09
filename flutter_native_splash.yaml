@@ -1,0 +1,8 @@
+flutter_native_splash:
+  color: "#3545AD"
+  color_dark: "#1E2433"
+  image: "assets/icon/fairledger_icon.png"
+  android_12:
+    color: "#3545AD"
+    color_dark: "#1E2433"
+    image: "assets/icon/fairledger_icon.png"
