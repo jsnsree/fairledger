@@ -105,7 +105,7 @@
 
 ---
 
-### Sprint 5: Phase 3 Polish Part 1 — Quick-Add Widgets, Reminders/UPI & E2E Encryption
+### Sprint 5: Phase 3 Polish Part 1 — Quick-Add Widgets, Reminders/UPI & E2E Encryption *(Completed — CI Verified `b524dc4`)*
 - **Sprint Goal:** Upgrade SQLite to v4, add Android/iOS quick-add home screen widgets, opt-in local reminders & UPI payment deep links, and optional AES-256-GCM E2E group encryption with QR key exchange.
 - **Prerequisites / Entry Criteria:** Phase 2 Gate (`QA-406`) passed.
 - **Ticket Allocation by Role:**
@@ -122,7 +122,7 @@
 
 ---
 
-### Sprint 6: Phase 3 BYO-GCP Adapter, Background Sync, i18n/a11y & Store Release
+### Sprint 6: Phase 3 BYO-GCP Adapter, Background Sync, i18n/a11y & Store Release *(Completed — CI Verified `edbf86e`)*
 - **Sprint Goal:** Deliver optional BYO-GCP Firestore real-time adapter, `workmanager` background sync, WCAG 2.1 AA accessibility & RTL localization, and finalize Store/OAuth release readiness.
 - **Prerequisites / Entry Criteria:** Sprint 5 DoD met (`ARCH-501` v4 schema stable).
 - **Ticket Allocation by Role:**

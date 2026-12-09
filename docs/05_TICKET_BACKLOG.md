@@ -15,8 +15,8 @@
 | **Sprint 2** | Phase 1 MVP Core Part 2 *(Completed — CI Verified `d01b563`)* | `CORE-201`, `UI-202`, `UI-203`, `UI-204`, `QA-205` |
 | **Sprint 3** | Phase 2 Pro Part 1 (FX, Receipts, OCR) *(Completed — CI Verified `db4e591`)* | `ARCH-301`, `CORE-302`, `CORE-303`, `CORE-304`, `UI-305`, `QA-306` |
 | **Sprint 4** | Phase 2 Pro Part 2 (Itemized, Recurring, Charts, Export) *(Completed — CI Verified `62926bd`)* | `DOM-401`, `CORE-402`, `CORE-403`, `UI-404`, `UI-405`, `QA-406` |
-| **Sprint 5** | Phase 3 Polish Part 1 (Widgets, Reminders/UPI, E2EE) | `ARCH-501`, `CORE-502`, `UI-503`, `QA-504` |
-| **Sprint 6** | Phase 3 Polish Part 2 (BYO-GCP, Background Sync, i18n, Release) | `ARCH-601`, `CORE-602`, `UI-603`, `BA-604`, `QA-605` |
+| **Sprint 5** | Phase 3 Polish Part 1 (Widgets, Reminders/UPI, E2EE) *(Completed — CI Verified `b524dc4`)* | `ARCH-501`, `CORE-502`, `UI-503`, `QA-504` |
+| **Sprint 6** | Phase 3 Polish Part 2 (BYO-GCP, Background Sync, i18n, Release) *(Completed — CI Verified `edbf86e`)* | `ARCH-601`, `CORE-602`, `UI-603`, `BA-604`, `QA-605` |
 
 ---
 
@@ -376,7 +376,7 @@
 
 ---
 
-## Sprint 5: Phase 3 Polish Part 1 — Quick-Add Widgets, Reminders/UPI & E2E Encryption
+## Sprint 5: Phase 3 Polish Part 1 — Quick-Add Widgets, Reminders/UPI & E2E Encryption *(Completed — CI Verified `b524dc4`)*
 
 ### `ARCH-501` — SQLite v3->v4 Migration & `EncryptedSyncRepository` (AES-256-GCM + QR Key Wrap)
 - **Phase / Sprint:** Phase 3 / Sprint 5
@@ -424,7 +424,7 @@
 
 ---
 
-## Sprint 6: Phase 3 BYO-GCP Adapter, Background Sync, i18n/a11y & Release Polish
+## Sprint 6: Phase 3 BYO-GCP Adapter, Background Sync, i18n/a11y & Release Polish *(Completed — CI Verified `edbf86e`)*
 
 ### `ARCH-601` — `GcpFirestoreSyncRepository` (BYO-GCP Adapter) & Security Rules Template
 - **Phase / Sprint:** Phase 3 / Sprint 6
